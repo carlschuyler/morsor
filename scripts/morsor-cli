@@ -1,0 +1,2998 @@
+#!/usr/bin/env python3
+"""
+HTTP CLI for the Morsor backend (stdlib only: no pip install required).
+"""
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+
+MAX_LOCAL_TROVE_ITEMS = 50_000
+TOKEN_JSON = re.compile(r'"token"\s*:\s*"([^"]+)"')
+TROVE_ROW_JSON = re.compile(
+    r'"id"\s*:\s*"((?:\\.|[^"\\])*)".*?"name"\s*:\s*"((?:\\.|[^"\\])*)".*?"count"\s*:\s*(\d+)',
+    re.DOTALL,
+)
+
+
+def die(msg: str, code: int = 2) -> None:
+    print(f"morsor-cli: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def get_version() -> str:
+    """Best-effort version string: the last git commit of this script's repo.
+
+    Falls back to "unknown" when git is unavailable or the script lives outside a
+    git work tree (e.g. copied somewhere on its own).
+    """
+    repo_dir = Path(__file__).resolve().parent
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo_dir), "log", "-1", "--format=%h %cs %s"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    line = out.stdout.strip()
+    if out.returncode != 0 or not line:
+        return "unknown"
+    return line
+
+
+_SESSION_TOKEN_FILE = Path.home() / ".morsor" / "session-token.json"
+
+
+def _save_session_token(token: str, base: str) -> None:
+    _SESSION_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _SESSION_TOKEN_FILE.write_text(
+        json.dumps({"token": token, "base": base}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    _SESSION_TOKEN_FILE.chmod(0o600)
+
+
+def _load_session_token(base: str) -> str | None:
+    try:
+        data = json.loads(_SESSION_TOKEN_FILE.read_text(encoding="utf-8"))
+        tok = data.get("token", "").strip()
+        return tok if tok else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _delete_session_token() -> None:
+    try:
+        _SESSION_TOKEN_FILE.unlink()
+    except OSError:
+        pass
+
+
+def _server_unreachable(base: str, e: URLError) -> str:
+    reason = str(e.reason) if hasattr(e, "reason") and e.reason else str(e)
+    return f"Cannot reach server at {strip_trailing_slash(base)}: {reason}"
+
+
+# Default User-Agent for all requests — prevents proxies (e.g. Cloudflare) from
+# blocking the default Python-urllib/3.x agent string.
+_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+
+_DEFAULT_HEADERS: dict[str, str] = {
+    "Accept": "application/json",
+    "User-Agent": _BROWSER_USER_AGENT,
+}
+
+def strip_trailing_slash(s: str) -> str:
+    return s[:-1] if s.endswith("/") and len(s) > 1 else s
+
+
+def shell_single_quoted(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def normalize_output_mode(raw: str) -> str:
+    v = (raw or "").strip().lower()
+    if v in ("json", "j"):
+        return "json"
+    if v in ("yaml", "y"):
+        return "yaml"
+    if v in ("text", "txt", "t"):
+        return "text"
+    die(f"invalid output mode: {raw} (expected json/j, yaml/y, or text/txt/t)")
+
+
+def dump_parsed_body(data: object, output_mode: str) -> None:
+    if output_mode == "yaml":
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            die(
+                "YAML output requires PyYAML. Install it with: pip install pyyaml\n"
+                "Or use -o json or -o text."
+            )
+        print(yaml.dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False))
+    else:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print()
+
+
+def print_document_body(json_str: str, output_mode: str) -> None:
+    """Print a trove document (full object) as YAML or pretty JSON."""
+    try:
+        data = json.loads(json_str)
+    except json.JSONDecodeError:
+        sys.stdout.write(json_str)
+        if json_str and not json_str.endswith("\n"):
+            print()
+        return
+    if output_mode == "text":
+        dump_parsed_body(data, "yaml")
+    else:
+        dump_parsed_body(data, output_mode)
+
+
+def map_shorthand_key(key: str) -> str:
+    m = {
+        "q": "query",
+        "p": "primaryTrove",
+        "primary": "primaryTrove",
+        "c": "compareTrove",
+        "compare": "compareTrove",
+        "P": "page",
+        "page": "page",
+        "S": "size",
+        "pageSize": "size",
+        "size": "size",
+        "s": "sortBy",
+        "sortBy": "sortBy",
+        "d": "sortDir",
+        "sortDir": "sortDir",
+        "t": "trove",
+        "trove": "trove",
+    }
+    return m.get(key, key)
+
+
+def add_shorthand_param(params: list[tuple[str, str]], key: str, value: str) -> None:
+    k = map_shorthand_key(key)
+    if k == "trove":
+        for part in value.split(","):
+            t = part.strip()
+            if t:
+                params.append(("trove", t))
+        return
+    params.append((k, value))
+
+
+def add_or_append_query(params: list[tuple[str, str]], value: str) -> None:
+    for j, (pk, pv) in enumerate(params):
+        if pk == "query":
+            params[j] = ("query", pv + " " + value)
+            return
+    params.append(("query", value))
+
+
+def encode_query(params: list[tuple[str, str]]) -> str:
+    if not params:
+        return ""
+    parts = []
+    for k, v in params:
+        parts.append(
+            urllib.parse.quote(k, safe="")
+            + "="
+            + urllib.parse.quote(v, safe="")
+        )
+    return "&".join(parts)
+
+
+def parse_shorthand_query(args: list[str], start_idx: int) -> str:
+    params: list[tuple[str, str]] = []
+    naked: list[str] = []
+    i = start_idx
+    while i < len(args):
+        a = args[i]
+        if a == "--man":
+            print_usage()
+            sys.exit(0)
+        if a in ("--help", "-h", "help"):
+            print_summary_usage()
+            sys.exit(0)
+        if a == "--":
+            i += 1
+            while i < len(args):
+                raw = args[i]
+                i += 1
+                if "=" not in raw or raw.index("=") <= 0:
+                    die(f"raw query items after -- must be key=value, got: {raw}")
+                eq = raw.index("=")
+                params.append((raw[:eq], raw[eq + 1 :]))
+            break
+        if a.startswith("--"):
+            nv = a[2:]
+            if not nv:
+                die(f"empty parameter name: {a}")
+            if "=" in nv:
+                eq = nv.index("=")
+                key, value = nv[:eq], nv[eq + 1 :]
+            else:
+                key = nv
+                i += 1
+                if i >= len(args):
+                    die(f"missing value for --{key}")
+                value = args[i]
+            add_shorthand_param(params, key, value)
+        elif a.startswith("-") and len(a) > 1:
+            nv = a[1:]
+            if "=" in nv:
+                eq = nv.index("=")
+                key, value = nv[:eq], nv[eq + 1 :]
+            else:
+                key = nv
+                i += 1
+                if i >= len(args):
+                    die(f"missing value for -{key}")
+                value = args[i]
+            add_shorthand_param(params, key, value)
+        else:
+            naked.append(a)
+        i += 1
+    if naked:
+        add_or_append_query(params, " ".join(naked))
+    return encode_query(params)
+
+
+def resolve_action(token: str) -> tuple[str, str] | None:
+    t = token.lower().rstrip(":")
+    actions = {
+        "trove": ("GET", "/api/troves"),
+        "troves": ("GET", "/api/troves"),
+        "status": ("GET", "/api/status"),
+        "search": ("GET", "/api/search"),
+        "dup": ("GET", "/api/search/duplicates"),
+        "dups": ("GET", "/api/search/duplicates"),
+        "duplicate": ("GET", "/api/search/duplicates"),
+        "duplicates": ("GET", "/api/search/duplicates"),
+        "dupliicates": ("GET", "/api/search/duplicates"),
+        "uniq": ("GET", "/api/search/uniques"),
+        "uniqs": ("GET", "/api/search/uniques"),
+        "unique": ("GET", "/api/search/uniques"),
+        "uniques": ("GET", "/api/search/uniques"),
+    }
+    if t in actions:
+        return actions[t]
+    return None
+
+
+def is_http_method(s: str) -> bool:
+    return s.upper() in ("GET", "POST", "HEAD")
+
+
+def is_local_command(token: str) -> bool:
+    return token.lower().rstrip(":") == "local"
+
+
+def is_dynamic_command(token: str) -> bool:
+    return token.lower().rstrip(":") == "dynamic"
+
+
+def pad_right(s: str, n: int) -> str:
+    return s if len(s) >= n else s + " " * (n - len(s))
+
+
+def print_search_text(json_str: str) -> None:
+    if not json_str or not json_str.strip():
+        return
+    try:
+        root = json.loads(json_str)
+    except json.JSONDecodeError:
+        return
+    results = root.get("results")
+    if not isinstance(results, list):
+        return
+    rows: list[tuple[float, str, str]] = []
+    for node in results:
+        if not isinstance(node, dict):
+            continue
+        payload = node["result"] if isinstance(node.get("result"), dict) else node
+        title = _json_text(payload.get("title"))
+        trove_id = _json_text(payload.get("troveId")) or ""
+        score = 0.0
+        sn = node.get("score")
+        if isinstance(sn, (int, float)):
+            score = float(sn)
+        rows.append((score, trove_id, title or ""))
+    if not rows:
+        return
+    max_trove = max(len(r[1]) for r in rows)
+    for score, trove_id, title in rows:
+        print(f"{score:.2f}\t{pad_right(trove_id, max_trove)}\t{title}")
+
+
+def _json_text(v: Any) -> str | None:
+    if v is None:
+        return None
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (int, float, bool)):
+        return str(v)
+    return json.dumps(v)
+
+
+def print_troves_text(json_str: str) -> None:
+    if not json_str or not json_str.strip():
+        return
+    try:
+        arr = json.loads(json_str)
+    except json.JSONDecodeError:
+        m = TROVE_ROW_JSON.finditer(json_str)
+        rows = []
+        for x in m:
+            rows.append((x.group(1), x.group(3), x.group(2), ""))
+        if not rows:
+            return
+    else:
+        if not isinstance(arr, list):
+            return
+        rows = []
+        for o in arr:
+            if not isinstance(o, dict):
+                continue
+            tag = "[local]" if o.get("cliCreated") else ""
+            rows.append((str(o.get("id", "")), str(o.get("count", "")), str(o.get("name", "")), tag))
+    max_id = max(len(r[0]) for r in rows) if rows else 0
+    max_c = max(len(r[1]) for r in rows) if rows else 0
+    for tid, cnt, name, tag in rows:
+        suffix = f"\t{tag}" if tag else ""
+        print(f"{pad_right(tid, max_id)}\t{pad_right(cnt, max_c)}\t{name}{suffix}")
+
+
+def print_duplicates_text(json_str: str) -> None:
+    if not json_str or not json_str.strip():
+        return
+    try:
+        root = json.loads(json_str)
+    except json.JSONDecodeError:
+        return
+    rows = root.get("rows")
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        prim = row.get("primary")
+        title = ""
+        if isinstance(prim, dict):
+            title = str(prim.get("title", ""))
+        print(title)
+        matches = row.get("matches") or []
+        if isinstance(matches, list):
+            for m in matches:
+                if not isinstance(m, dict):
+                    continue
+                res = m.get("result")
+                mtitle = str(res.get("title", "")) if isinstance(res, dict) else ""
+                try:
+                    score = float(m.get("score", 0))
+                except (TypeError, ValueError):
+                    score = 0.0
+                print(f"\t{score:07.3f}\t{mtitle}")
+
+
+def print_uniques_text(json_str: str) -> None:
+    if not json_str or not json_str.strip():
+        return
+    try:
+        root = json.loads(json_str)
+    except json.JSONDecodeError:
+        return
+    results = root.get("results")
+    if not isinstance(results, list):
+        return
+    for u in results:
+        if not isinstance(u, dict):
+            continue
+        item = u.get("item")
+        if isinstance(item, dict):
+            title = str(item.get("title", ""))
+        else:
+            title = ""
+        print(title)
+        near = u.get("nearMisses") or []
+        if isinstance(near, list):
+            for m in near:
+                if not isinstance(m, dict):
+                    continue
+                res = m.get("result")
+                mtitle = str(res.get("title", "")) if isinstance(res, dict) else ""
+                try:
+                    score = float(m.get("score", 0))
+                except (TypeError, ValueError):
+                    score = 0.0
+                print(f"\t{score:07.3f}\t{mtitle}")
+
+
+def print_text_for_path(json_str: str, path: str) -> None:
+    if "/api/troves" == path:
+        print_troves_text(json_str)
+    elif path.startswith("/api/troves/"):
+        print_document_body(json_str, "text")
+    elif "/duplicates" in path:
+        print_duplicates_text(json_str)
+    elif "/uniques" in path:
+        print_uniques_text(json_str)
+    else:
+        print_search_text(json_str)
+
+
+def local_trove_err(msg: str) -> None:
+    print(f"morsor-cli: local trove create: {msg}", file=sys.stderr)
+
+
+def json_body_preview(s: str, max_chars: int) -> str:
+    if s is None:
+        return "(null)"
+    if len(s) <= max_chars:
+        return s
+    return s[:max_chars] + f"\n… ({len(s)} chars total)"
+
+
+def run_local_trove(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    show_headers: bool,
+    debug: bool,
+    output_mode: str,
+    positional: list[str],
+    preparsed_name_override: str | None = None,
+    sister_trove_id: str | None = None,
+) -> None:
+    idx = 1
+    input_file: Path | None = None
+    name_override: str | None = preparsed_name_override
+    while idx < len(positional):
+        token = positional[idx]
+        if token.startswith("--name="):
+            value = token.split("=", 1)[1].strip()
+            if not value:
+                die("local trove create: --name requires a non-empty value")
+            if name_override is not None:
+                die("local trove create: --name was provided more than once")
+            name_override = value
+            idx += 1
+            continue
+        if token == "--name":
+            idx += 1
+            if idx >= len(positional):
+                die("local trove create: --name requires a value")
+            value = positional[idx].strip()
+            if not value:
+                die("local trove create: --name requires a non-empty value")
+            if name_override is not None:
+                die("local trove create: --name was provided more than once")
+            name_override = value
+            idx += 1
+            continue
+        if token.startswith("-"):
+            die(f"unknown option for local trove create: {token}")
+        if input_file is not None:
+            die("local trove create: unexpected extra arguments (expected at most one filename)")
+        input_file = Path(token).resolve()
+        idx += 1
+    if input_file is not None:
+        if not input_file.is_file():
+            die(f"not a file: {input_file}")
+        lines = input_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        display_name = str(input_file)
+        input_label = f"file {input_file}"
+        stdin_id_prefix = None
+    else:
+        lines = sys.stdin.read().splitlines()
+        ts = int(time.time())
+        display_name = f"stdin-{ts}"
+        input_label = "stdin"
+        stdin_id_prefix = f"local-{ts}"
+
+    if name_override is not None:
+        display_name = name_override
+
+    titles = [line.strip() for line in lines if line.strip()]
+    if not titles:
+        die("local trove create: no non-empty item titles were provided")
+    if len(titles) > MAX_LOCAL_TROVE_ITEMS:
+        die(f"too many items (max {MAX_LOCAL_TROVE_ITEMS}): {len(titles)}")
+
+    items = []
+    for i, title in enumerate(titles, start=1):
+        item_id = str(i) if stdin_id_prefix is None else f"{stdin_id_prefix}-{i}"
+        items.append(
+            {
+                "id": item_id,
+                "title": title,
+                "files": [],
+            }
+        )
+    body_obj: dict = {"displayName": display_name, "items": items, "cliCreated": True}
+    if sister_trove_id:
+        body_obj["sisterTroveId"] = sister_trove_id
+    body_bytes = json.dumps(body_obj).encode("utf-8")
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/ephemeral-troves"
+    local_trove_err(f"input {input_label}")
+    local_trove_err(f"items {len(titles)}, JSON payload {len(body_bytes)} bytes")
+    local_trove_err(f"POST {url}")
+    if debug:
+        sample = ", ".join(titles[:10])
+        if len(titles) > 10:
+            sample += " …"
+        local_trove_err(f"[verbose] first item titles: {sample}")
+        local_trove_err(f"[verbose] displayName (trove label) {display_name}")
+        local_trove_err(
+            "[verbose] JSON body preview (first 800 chars):\n"
+            + json_body_preview(json.dumps(body_obj), 800)
+        )
+    headers = {**_DEFAULT_HEADERS, "Content-Type": "application/json"}
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    req = urllib.request.Request(url, data=body_bytes, method="POST", headers=headers)
+    if debug:
+        print("[debug] request: POST " + url, file=sys.stderr)
+        for k, v in headers.items():
+            if k.lower() == "authorization":
+                print(f"[debug] {k}: <redacted>", file=sys.stderr)
+            else:
+                print(f"[debug] {k}: {v}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            code = resp.status
+            if debug:
+                print(f"[debug] response: {code} {resp.url}", file=sys.stderr)
+            if show_headers:
+                print(f"{code} {resp.url}")
+                for hk, hv in resp.headers.items():
+                    print(f"{hk}: {hv}")
+                print()
+            _finish_local_trove_response(code, raw, output_mode, debug, dict(resp.headers))
+    except HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        code = e.code
+        local_trove_err(f"HTTP {code}, response body {len(raw)} chars")
+        if 300 <= code < 400:
+            loc = e.headers.get("Location") if e.headers else None
+            if loc:
+                local_trove_err(
+                    f"redirect Location: {loc} (urllib may not follow POST redirects; often /login)"
+                )
+        if code in (401, 403):
+            local_trove_err(
+                "auth failed — run `morsor-cli login` or use -t/--token"
+            )
+        if raw:
+            local_trove_err("error response body:\n" + json_body_preview(raw, 4096))
+        if output_mode == "json":
+            print(raw)
+        sys.exit(1)
+    except URLError as e:
+        die(_server_unreachable(base, e))
+
+
+def _finish_local_trove_response(
+    code: int, raw: str, output_mode: str, debug: bool, resp_headers: dict[str, str]
+) -> None:
+    local_trove_err(f"HTTP {code}, response body {len(raw)} chars")
+    if 300 <= code < 400:
+        loc = resp_headers.get("Location")
+        if loc:
+            local_trove_err(
+                f"redirect Location: {loc} (POST redirects often mean auth/CSRF; check server)"
+            )
+    if code in (401, 403):
+        local_trove_err(
+            "auth failed — run `morsor-cli login` or use -t/--token"
+        )
+    if debug and raw.strip():
+        local_trove_err(
+            "[verbose] response body preview (first 800 chars):\n" + json_body_preview(raw, 800)
+        )
+    if code >= 400 and raw.strip():
+        local_trove_err("error response body:\n" + json_body_preview(raw, 4096))
+    if output_mode == "text":
+        print_ephemeral_register_text(raw, debug)
+    else:
+        sys.stdout.write(raw)
+        if raw and not raw.endswith("\n"):
+            print()
+    if code >= 400:
+        sys.exit(1)
+
+
+def print_ephemeral_register_text(json_str: str, debug: bool) -> None:
+    if not json_str or not json_str.strip():
+        local_trove_err(
+            "success path but response body is empty — check server logs; nothing printed on stdout"
+        )
+        return
+    try:
+        o = json.loads(json_str)
+        tid = o.get("troveId")
+        name = o.get("displayName")
+        cnt = o.get("count")
+        if tid is not None and name is not None and cnt is not None:
+            if debug:
+                local_trove_err("[verbose] parsed troveId/displayName/count from JSON ok")
+            print(f"troveId\t{tid}")
+            print(f"name\t{name}")
+            print(f"count\t{cnt}")
+            return
+    except json.JSONDecodeError:
+        pass
+    local_trove_err(
+        "could not parse troveId + displayName + count from JSON; raw body on stdout"
+    )
+    print(json_str.rstrip() + ("\n" if json_str and not json_str.endswith("\n") else ""))
+
+
+def _read_inline_items(items_file: str | None) -> list[str]:
+    """Read item titles (one per line) for the "-" trove, from items_file or stdin."""
+    if items_file:
+        p = Path(items_file)
+        if not p.is_file():
+            die(f"--items file not found: {p}")
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    else:
+        lines = sys.stdin.read().splitlines()
+    titles = [line.strip() for line in lines if line.strip()]
+    if not titles:
+        src = f"file {items_file}" if items_file else "stdin"
+        die(f"the '-' trove has no items: no non-empty titles read from {src}")
+    if len(titles) > MAX_LOCAL_TROVE_ITEMS:
+        die(f"too many inline items (max {MAX_LOCAL_TROVE_ITEMS}): {len(titles)}")
+    return titles
+
+
+def _register_inline_trove(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    titles: list[str],
+    items_file: str | None,
+) -> str:
+    """Register the inline "-" items as a temporary ephemeral trove; return its trove id.
+
+    The caller is responsible for deleting it afterward (see _delete_ephemeral_trove).
+    """
+    ts = int(time.time())
+    display_name = str(Path(items_file).resolve()) if items_file else f"stdin-{ts}"
+    items = [
+        {"id": f"inline-{ts}-{i}", "title": t, "files": []}
+        for i, t in enumerate(titles, start=1)
+    ]
+    body_obj = {"displayName": display_name, "items": items, "cliCreated": True}
+    body_bytes = json.dumps(body_obj).encode("utf-8")
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/ephemeral-troves"
+    headers = {**_DEFAULT_HEADERS, "Content-Type": "application/json"}
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    req = urllib.request.Request(url, data=body_bytes, method="POST", headers=headers)
+    if debug:
+        print(f"[debug] POST {url} (register inline '-' trove, {len(items)} items)", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        if e.code in (401, 403):
+            die("not authenticated — run 'morsor-cli login' or pass -T/--token")
+        die(f"failed to register inline '-' trove: HTTP {e.code} {json_body_preview(raw, 1024)}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    try:
+        trove_id = json.loads(raw).get("troveId")
+    except json.JSONDecodeError:
+        trove_id = None
+    if not trove_id:
+        die("failed to register inline '-' trove: no troveId in response")
+    print(
+        f"morsor-cli: registered inline '-' trove {trove_id} ({len(items)} items)",
+        file=sys.stderr,
+    )
+    return trove_id
+
+
+def run_logout(base: str, bearer: str | None, debug: bool = False, revoke_all: bool = False) -> None:
+    if not bearer or not bearer.strip():
+        die(f"not logged in — no token found in {_SESSION_TOKEN_FILE}, MORSOR_CLI_TOKEN, or -T/--token")
+    path = "/api/tokens" if revoke_all else "/api/tokens/current"
+    url = strip_trailing_slash(base) + path
+    req = urllib.request.Request(
+        url,
+        method="DELETE",
+        headers={**_DEFAULT_HEADERS, "Authorization": "Bearer " + bearer.strip()},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=30)
+    except HTTPError as e:
+        if e.code == 401:
+            pass  # token already expired or revoked — that's fine, we're logging out
+        else:
+            die(f"logout failed: HTTP {e.code} {e.reason}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    _delete_session_token()
+    if revoke_all:
+        print(f"morsor-cli: logged out — every token for this account revoked and {_SESSION_TOKEN_FILE} deleted", file=sys.stderr)
+    else:
+        print(f"morsor-cli: logged out — this machine's token revoked and {_SESSION_TOKEN_FILE} deleted", file=sys.stderr)
+    print(f"morsor-cli: run 'eval $(morsor-cli logout)' to also clear MORSOR_CLI_TOKEN from this shell", file=sys.stderr)
+    print("unset MORSOR_CLI_TOKEN")
+
+
+def run_login(base: str, debug: bool = False) -> None:
+    user = input("Username: ").strip()
+    pw = getpass.getpass("Password: ")
+    if not user or not pw:
+        die("username and password are required")
+    # One request: credentials in, a token for this machine out. Each login mints its own
+    # token named after this machine rather than revoking other machines' tokens, so
+    # morsor-cli can run signed in on several machines. 'morsor-cli logout --all' revokes all.
+    base_u = strip_trailing_slash(base)
+    req = urllib.request.Request(
+        base_u + "/api/auth/app-login",
+        data=json.dumps({"username": user, "password": pw, "device": socket.gethostname()}).encode("utf-8"),
+        method="POST",
+        headers={**_DEFAULT_HEADERS, "Content-Type": "application/json"},
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=120)
+    except HTTPError as e:
+        if e.code == 401:
+            die("login failed: invalid username or password")
+        if e.code == 503:
+            die("login failed: the server could not check the credentials right now; try again later")
+        die(f"login failed: HTTP {e.code} {e.reason} — check the server URL")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    body = resp.read().decode("utf-8", errors="replace")
+    if debug:
+        print(f"[debug] /api/auth/app-login: HTTP {resp.status}", file=sys.stderr)
+    m = TOKEN_JSON.search(body)
+    tok = m.group(1) if m else None
+    if not tok:
+        die("login failed: no token in response")
+    _save_session_token(tok, base_u)
+    print(f"morsor-cli: logged in — token saved to {_SESSION_TOKEN_FILE}", file=sys.stderr)
+    print(f"morsor-cli: run 'eval $(morsor-cli login)' to also set MORSOR_CLI_TOKEN in this shell", file=sys.stderr)
+    print("export MORSOR_CLI_TOKEN=" + shell_single_quoted(tok))
+
+
+def http_request(
+    base: str,
+    method: str,
+    path: str,
+    query: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    body_file: str | None,
+    show_headers: bool,
+    debug: bool,
+    output_mode: str,
+) -> None:
+    token = bearer
+    url = strip_trailing_slash(base) + path
+    if query:
+        url += "?" + query
+    data = None
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if method == "POST" and body_file:
+        data = Path(body_file).read_bytes()
+        if not any(h.lower().startswith("content-type:") for h in extra_headers):
+            headers["Content-Type"] = "application/json"
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    if debug:
+        print(f"[debug] request: {method} {url}", file=sys.stderr)
+        for k, v in headers.items():
+            if k.lower() == "authorization":
+                print(f"[debug] {k}: <redacted>", file=sys.stderr)
+            else:
+                print(f"[debug] {k}: {v}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if debug:
+                print(f"[debug] response: {resp.status} {resp.url}", file=sys.stderr)
+            if show_headers:
+                print(f"{resp.status} {resp.url}")
+                for hk, hv in resp.headers.items():
+                    print(f"{hk}: {hv}")
+                print()
+            elif debug:
+                print(f"{resp.status} {resp.url}", file=sys.stderr)
+            if output_mode == "text":
+                print_text_for_path(raw, path)
+            elif output_mode == "yaml" and path.startswith("/api/troves/"):
+                print_document_body(raw, "yaml")
+            else:
+                sys.stdout.write(raw)
+                if raw and not raw.endswith("\n"):
+                    print()
+            if resp.status >= 400:
+                sys.exit(1)
+    except HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        print(f"morsor-cli: HTTP {e.code} {url}", file=sys.stderr)
+        if e.code == 400:
+            try:
+                err_obj = json.loads(raw)
+                if isinstance(err_obj, dict) and err_obj.get("error"):
+                    print(f"morsor-cli: {err_obj['error']}", file=sys.stderr)
+            except (json.JSONDecodeError, KeyError):
+                pass
+        elif 300 <= e.code < 400:
+            loc = e.headers.get("Location") if e.headers else None
+            if loc:
+                print(f"morsor-cli: redirect to {loc}", file=sys.stderr)
+            print(
+                "morsor-cli: not authenticated — run 'morsor-cli login' or pass -T/--token",
+                file=sys.stderr,
+            )
+        elif e.code == 404:
+            print("morsor-cli: not found — check the trove id (run 'morsor-cli troves')", file=sys.stderr)
+        elif e.code in (401, 403):
+            print("morsor-cli: not authenticated — run 'morsor-cli login' or pass -T/--token", file=sys.stderr)
+        elif e.code == 502:
+            print("morsor-cli: bad gateway — backend server may be down", file=sys.stderr)
+        elif e.code == 503:
+            print("morsor-cli: service unavailable — backend server may be down", file=sys.stderr)
+        if debug:
+            print(f"[debug] response: {e.code}", file=sys.stderr)
+        if show_headers and e.headers:
+            print(f"{e.code}")
+            for hk, hv in e.headers.items():
+                print(f"{hk}: {hv}")
+            print()
+        if output_mode == "json":
+            sys.stdout.write(raw)
+        sys.exit(1)
+    except URLError as e:
+        die(_server_unreachable(base, e))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# local init / local refresh
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _morsor_properties_file() -> str:
+    v = os.environ.get("MORSOR_PROPERTIES_FILE", "").strip()
+    if not v:
+        die("MORSOR_PROPERTIES_FILE is not set — point it to your morsor config YAML or JSON file")
+    return v
+
+
+def _load_morsor_properties(props_file: str) -> dict:
+    p = Path(props_file)
+    if not p.is_file():
+        die(f"MORSOR_PROPERTIES_FILE not found: {p}")
+    content = p.read_text(encoding="utf-8")
+    # JSON if extension is .json or content starts with '{'
+    if p.suffix.lower() == ".json" or content.lstrip().startswith("{"):
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError as e:
+            die(f"Failed to parse {p} as JSON: {e}")
+    # YAML: optional PyYAML
+    try:
+        import yaml  # type: ignore
+        result = yaml.safe_load(content)
+        if not isinstance(result, dict):
+            die(f"Expected a YAML mapping at the top level in {p}")
+        return result
+    except ImportError:
+        die(
+            f"{p} appears to be YAML but PyYAML is not installed.\n"
+            "Install it with: pip install pyyaml\n"
+            "Or convert the file to JSON format."
+        )
+    except Exception as e:
+        die(f"Failed to parse {p} as YAML: {e}")
+
+
+def _get_trove_aliases(data: dict) -> dict[str, list[str]]:
+    """Return {alias: [trove-id, ...]} from morsor.trove-aliases in the config."""
+    aliases: dict[str, list[str]] = {}
+    try:
+        entries = data["morsor"]["trove-aliases"]
+    except (KeyError, TypeError):
+        return aliases
+    if not isinstance(entries, list):
+        return aliases
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        alias = entry.get("alias", "").strip()
+        raw_ids = entry.get("trove-ids", "")
+        if not alias:
+            continue
+        if isinstance(raw_ids, list):
+            ids = [str(t).strip() for t in raw_ids if str(t).strip()]
+        else:
+            ids = [t.strip() for t in str(raw_ids).split(",") if t.strip()]
+        if ids:
+            aliases[alias] = ids
+    return aliases
+
+
+def _load_trove_aliases() -> dict[str, list[str]]:
+    """Load trove aliases from MORSOR_PROPERTIES_FILE, returning {} if unset or missing."""
+    v = os.environ.get("MORSOR_PROPERTIES_FILE", "").strip()
+    if not v:
+        return {}
+    p = Path(v)
+    if not p.is_file():
+        return {}
+    content = p.read_text(encoding="utf-8")
+    try:
+        if p.suffix.lower() == ".json" or content.lstrip().startswith("{"):
+            data = json.loads(content)
+        else:
+            import yaml  # type: ignore
+            data = yaml.safe_load(content)
+        if not isinstance(data, dict):
+            return {}
+        return _get_trove_aliases(data)
+    except Exception:
+        return {}
+
+
+def _expand_trove_aliases(ids: list[str], aliases: dict[str, list[str]]) -> list[str]:
+    """Expand any alias in ids to its constituent trove IDs, preserving non-alias ids as-is."""
+    result: list[str] = []
+    for t in ids:
+        if t in aliases:
+            result.extend(aliases[t])
+        else:
+            result.append(t)
+    return result
+
+
+def _get_server_trove_aliases(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+) -> dict[str, list[str]]:
+    """Fetch server-defined trove groups from GET /api/trove-groups as {id: [trove-id, ...]}.
+
+    Non-fatal: returns {} on any failure (server unreachable, older server without this
+    endpoint, bad response) so alias expansion still works from local config alone.
+    """
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/trove-groups"
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            continue
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, headers=headers)
+    if debug:
+        print(f"[debug] GET {url}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            return {}
+        result: dict[str, list[str]] = {}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            gid = item.get("id")
+            trove_ids = item.get("troveIds")
+            if not gid or not isinstance(trove_ids, list):
+                continue
+            result[str(gid)] = [str(t) for t in trove_ids]
+        return result
+    except (HTTPError, URLError, json.JSONDecodeError, OSError) as e:
+        if debug:
+            print(f"[debug] GET {url} failed: {e}", file=sys.stderr)
+        return {}
+
+
+def _merge_trove_aliases(
+    local_aliases: dict[str, list[str]], server_aliases: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    """Merge server-defined trove groups with local trove-aliases config.
+
+    On an id clash the local definition wins outright (no merging of the two id lists);
+    a warning is printed to stderr so the override isn't silent.
+    """
+    merged = dict(server_aliases)
+    for alias, ids in local_aliases.items():
+        if alias in merged:
+            print(
+                f"morsor-cli: warning: local trove alias {alias!r} overrides the "
+                f"server-defined trove group with the same id",
+                file=sys.stderr,
+            )
+        merged[alias] = ids
+    return merged
+
+
+def _load_merged_trove_aliases(
+    base: str, bearer: str | None, extra_headers: list[str], debug: bool
+) -> dict[str, list[str]]:
+    """Local trove-aliases config (MORSOR_PROPERTIES_FILE) merged with server-side trove
+    groups; local definitions win on id clashes (see _merge_trove_aliases)."""
+    local_aliases = _load_trove_aliases()
+    server_aliases = _get_server_trove_aliases(base, bearer, extra_headers, debug)
+    return _merge_trove_aliases(local_aliases, server_aliases)
+
+
+def _expand_sisters(
+    sisters: list, aliases: dict[str, list[str]]
+) -> list[tuple[str, str, list[str]]]:
+    """Expand sister config entries into (path, raw_trove_id, [companion_trove_id, ...]) triples.
+
+    Each config entry produces one triple. The raw trove-id (which may be an alias) is kept so
+    callers can derive a deterministic ephemeral ID that encodes the config entry.  Aliases are
+    expanded into the companion list. Duplicate (path, raw_trove_id) pairs are deduplicated.
+    """
+    seen: set[tuple[str, str]] = set()
+    result: list[tuple[str, str, list[str]]] = []
+    for s in sisters:
+        if not isinstance(s, dict):
+            continue
+        raw_trove_id = (s.get("trove-id") or "").strip()
+        path = (s.get("path") or "").strip()
+        if not raw_trove_id or not path:
+            continue
+        key = (path, raw_trove_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        companions = _expand_trove_aliases([raw_trove_id], aliases)
+        result.append((path, raw_trove_id, companions))
+    return result
+
+
+def _get_sisters(data: dict, props_file: str) -> list:
+    try:
+        sisters = data["morsor"]["local"]["sisters"]
+    except (KeyError, TypeError):
+        die(f"Config file {props_file} must contain morsor.local.sisters array")
+    if not isinstance(sisters, list):
+        die(f"morsor.local.sisters in {props_file} must be a list")
+    return sisters
+
+
+def _scan_directory(path: str) -> list[str]:
+    p = Path(path)
+    if not p.is_dir():
+        die(f"Not a directory: {path}")
+    try:
+        return sorted(os.listdir(p))
+    except PermissionError as e:
+        die(f"Cannot read directory {path}: {e}")
+
+
+def _dir_content_hash(entries: list[str]) -> str:
+    """SHA-256 of the sorted, newline-joined directory listing."""
+    return hashlib.sha256("\n".join(sorted(entries)).encode()).hexdigest()
+
+
+def _sister_trove_id(path: str, trove_id: str) -> str:
+    """Return a deterministic ephemeral trove ID for a sister config entry.
+
+    Format: sister-link_<hostname>:<path>∈<trove-id-or-alias>
+    Example: sister-link_myMac.local:/Volumes/Movies∈synology-movies
+    """
+    hostname = socket.gethostname()
+    return f"sister-link_{hostname}:{path}∈{trove_id}"
+
+
+def _get_server_sisters(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+) -> dict[str, list[dict]]:
+    """Fetch current sister registrations from GET /api/ephemeral-troves/sisters.
+
+    Returns dict: trove_id -> list of {"ephemeralId": ..., "contentHash": ..., "registeredAt": ...}
+    Each companion trove may have multiple sisters (different paths/hosts).
+    """
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/ephemeral-troves/sisters"
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    req = urllib.request.Request(url, headers=headers)
+    if debug:
+        print(f"[debug] GET {url}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            result: dict[str, list[dict]] = {}
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                companion = item.get("troveId")
+                if not companion:
+                    continue
+                entry = {
+                    "ephemeralId": item.get("ephemeralTroveId"),
+                    "contentHash": item.get("contentHash"),
+                    "registeredAt": item.get("registeredAt"),
+                }
+                result.setdefault(companion, []).append(entry)
+            return result
+    except HTTPError as e:
+        die(f"GET /api/ephemeral-troves/sisters failed: HTTP {e.code}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+
+
+def _delete_ephemeral_trove(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    ephemeral_id: str,
+) -> None:
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/ephemeral-troves/" + urllib.parse.quote(ephemeral_id, safe="")
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    req = urllib.request.Request(url, method="DELETE", headers=headers)
+    if debug:
+        print(f"[debug] DELETE {url}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            pass
+    except HTTPError as e:
+        if e.code == 404:
+            if debug:
+                print(f"[debug] DELETE {ephemeral_id}: not found (already gone)", file=sys.stderr)
+        else:
+            print(f"morsor-cli: local: DELETE {ephemeral_id} failed: HTTP {e.code}", file=sys.stderr)
+    except URLError as e:
+        die(_server_unreachable(base, e))
+
+
+def _post_sister_trove(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    display_name: str,
+    items: list[dict],
+    sister_trove_ids: list[str],
+    content_hash: str | None = None,
+    explicit_trove_id: str | None = None,
+) -> dict | None:
+    token = bearer
+    body_obj: dict = {
+        "displayName": display_name,
+        "items": items,
+        "cliCreated": True,
+        "sisterTroveIds": sister_trove_ids,
+    }
+    if content_hash:
+        body_obj["contentHash"] = content_hash
+    if explicit_trove_id:
+        body_obj["explicitTroveId"] = explicit_trove_id
+    body_bytes = json.dumps(body_obj).encode("utf-8")
+    url = strip_trailing_slash(base) + "/api/ephemeral-troves"
+    headers = {**_DEFAULT_HEADERS, "Content-Type": "application/json"}
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    req = urllib.request.Request(url, data=body_bytes, method="POST", headers=headers)
+    if debug:
+        print(f"[debug] POST {url} sisterTroveIds={sister_trove_ids} items={len(items)}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        print(
+            f"morsor-cli: local: POST /api/ephemeral-troves for sister of {sister_trove_ids} failed: HTTP {e.code}",
+            file=sys.stderr,
+        )
+        if raw:
+            print(f"  {raw[:400]}", file=sys.stderr)
+        return None
+    except URLError as e:
+        die(_server_unreachable(base, e))
+
+
+def run_sister_link_of(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    show_headers: bool,
+    debug: bool,
+    output_mode: str,
+    positional: list[str],
+    preparsed_name_override: str | None = None,
+) -> None:
+    """Like local trove create but marks the new ephemeral trove as a sister of a companion trove."""
+    # positional[0] = sister_trove_id, positional[1:] = optional file / --name args
+    if not positional or not positional[0].strip():
+        die("sister-link-of requires a companion trove ID")
+    sister_trove_id = positional[0].strip()
+    # Reuse run_local_trove with the sister_trove_id injected into the body.
+    run_local_trove(
+        base, bearer, extra_headers, show_headers, debug, output_mode,
+        ["sister-link-of"] + positional[1:],
+        preparsed_name_override,
+        sister_trove_id=sister_trove_id,
+    )
+
+
+def _fetch_troves_list(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+) -> list[dict]:
+    """Return the raw list of trove objects from GET /api/troves."""
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/troves"
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, headers=headers)
+    if debug:
+        print(f"[debug] GET {url}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as e:
+        die(f"GET /api/troves failed: HTTP {e.code}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    try:
+        arr = json.loads(raw)
+    except json.JSONDecodeError:
+        die("GET /api/troves: could not parse JSON response")
+    return [o for o in arr if isinstance(o, dict) and o.get("id")]
+
+
+def _fetch_non_ephemeral_trove_ids(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+) -> set[str]:
+    """Return the set of non-ephemeral trove IDs currently known to the server."""
+    return {
+        str(o["id"])
+        for o in _fetch_troves_list(base, bearer, extra_headers, debug)
+        if not o.get("cliCreated")
+    }
+
+
+
+def run_sister_link_create(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+) -> None:
+    """Reconcile sister-link troves from MORSOR_PROPERTIES_FILE with the server index.
+
+    For each configured sister: delete any existing ephemeral trove for it, then
+    register a fresh one from the current directory contents.
+    Any ephemeral troves in the state file that are no longer in the config are also deleted.
+    """
+    props_file = _morsor_properties_file()
+    data = _load_morsor_properties(props_file)
+    sisters = _get_sisters(data, props_file)
+    local_aliases = _get_trove_aliases(data)
+    server_aliases = _get_server_trove_aliases(base, bearer, extra_headers, debug)
+    aliases = _merge_trove_aliases(local_aliases, server_aliases)
+    expanded = _expand_sisters(sisters, aliases)  # list of (path, raw_trove_id, [companion_id, ...])
+
+    # All companion trove IDs referenced in the config (after alias expansion).
+    configured_ids: set[str] = {c for _, _, companions in expanded for c in companions}
+    # All ephemeral IDs the config expects to exist on the server.
+    configured_ephemeral_ids: set[str] = {
+        _sister_trove_id(path, raw_tid) for path, raw_tid, _ in expanded
+    }
+
+    server_trove_ids = _fetch_non_ephemeral_trove_ids(base, bearer, extra_headers, debug)
+    unknown = sorted(configured_ids - server_trove_ids)
+    if unknown:
+        die(
+            "sister-link load: the following configured trove-id(s) do not exist on the server:\n"
+            + "".join(f"  {tid}\n" for tid in unknown)
+            + "Check your MORSOR_PROPERTIES_FILE or run 'morsor-cli troves' to see available troves."
+        )
+
+    server_state = _get_server_sisters(base, bearer, extra_headers, debug)
+
+    # Delete orphaned ephemeral troves: server entries whose ephemeral ID is no longer expected.
+    deleted_ids: set[str] = set()
+    for companion_id, entries in server_state.items():
+        for entry in entries:
+            ephemeral_id = entry.get("ephemeralId")
+            if not ephemeral_id or ephemeral_id in deleted_ids:
+                continue
+            if ephemeral_id not in configured_ephemeral_ids:
+                print(
+                    f"morsor-cli: sister-link load: removing orphan {ephemeral_id}"
+                    f" (sister of {companion_id!r})",
+                    file=sys.stderr,
+                )
+                _delete_ephemeral_trove(base, bearer, extra_headers, debug, ephemeral_id)
+                deleted_ids.add(ephemeral_id)
+
+    rows: list[tuple[str, str, int, str]] = []  # companions_label, ephemeral_id, count, path
+
+    for path, raw_trove_id, companions in expanded:
+        explicit_id = _sister_trove_id(path, raw_trove_id)
+        companions_label = ",".join(companions)
+
+        print(f"morsor-cli: sister-link load: scanning {path!r} …", file=sys.stderr)
+        dir_entries = _scan_directory(path)
+        content_hash = _dir_content_hash(dir_entries)
+
+        # Find the server entry for this explicit ID under any companion (they all share one ID).
+        existing_entry = None
+        for companion_id in companions:
+            existing_entry = next(
+                (e for e in server_state.get(companion_id, []) if e.get("ephemeralId") == explicit_id),
+                None,
+            )
+            if existing_entry:
+                break
+
+        if existing_entry and existing_entry.get("contentHash") == content_hash:
+            print(
+                f"morsor-cli: sister-link load:   no change since last upload, skipping {explicit_id!r}",
+                file=sys.stderr,
+            )
+            rows.append((companions_label, explicit_id, 0, path))
+            continue
+
+        if existing_entry:
+            print(
+                f"morsor-cli: sister-link load: replacing {explicit_id} for {companions_label!r}",
+                file=sys.stderr,
+            )
+            _delete_ephemeral_trove(base, bearer, extra_headers, debug, explicit_id)
+
+        items = [{"id": str(i + 1), "title": name, "files": []} for i, name in enumerate(dir_entries)]
+        print(f"morsor-cli: sister-link load:   {len(items)} items", file=sys.stderr)
+
+        reg = _post_sister_trove(
+            base, bearer, extra_headers, debug, path, items, companions, content_hash,
+            explicit_trove_id=explicit_id,
+        )
+        if reg is None:
+            die(f"Failed to register sister trove for {companions_label!r}")
+
+        ephemeral_id = reg.get("troveId", "")
+        count = reg.get("count", len(items))
+        rows.append((companions_label, ephemeral_id, count, path))
+        print(
+            f"morsor-cli: sister-link load:   registered {ephemeral_id} ({count} items)",
+            file=sys.stderr,
+        )
+
+    if output_mode == "json":
+        print(json.dumps(
+            [{"companions": r[0].split(","), "ephemeralId": r[1], "count": r[2], "path": r[3]}
+             for r in rows],
+            indent=2,
+        ))
+    else:
+        if rows:
+            max_c = max(len(r[0]) for r in rows)
+            max_eid = max(len(r[1]) for r in rows)
+            for companions_label, ephemeral_id, count, path in rows:
+                print(f"{pad_right(companions_label, max_c)}\t{pad_right(ephemeral_id, max_eid)}\t{count}\t{path}")
+
+
+def run_sister_link_list(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+) -> None:
+    """Print all configured sisters with upload status. Troves not in config are not shown."""
+    props_file = _morsor_properties_file()
+    data = _load_morsor_properties(props_file)
+    sisters = _get_sisters(data, props_file)
+    local_aliases = _get_trove_aliases(data)
+    server_aliases = _get_server_trove_aliases(base, bearer, extra_headers, debug)
+    aliases = _merge_trove_aliases(local_aliases, server_aliases)
+    expanded = _expand_sisters(sisters, aliases)  # list of (path, raw_trove_id, [companion_id, ...])
+    server_state = _get_server_sisters(base, bearer, extra_headers, debug)
+
+    rows = []
+    for path, raw_trove_id, companions in expanded:
+        explicit_id = _sister_trove_id(path, raw_trove_id)
+        companions_label = ",".join(companions)
+        # Find the server entry for this explicit ID under any companion.
+        server_entry = None
+        for companion_id in companions:
+            server_entry = next(
+                (e for e in server_state.get(companion_id, []) if e.get("ephemeralId") == explicit_id),
+                None,
+            )
+            if server_entry:
+                break
+        registered_at = server_entry.get("registeredAt") if server_entry else None
+        if not server_entry:
+            status = "Not Uploaded"
+        elif registered_at:
+            status = f"Uploaded on {registered_at}"
+        else:
+            status = "Uploaded"
+        rows.append((companions_label, path, explicit_id, status))
+
+    if not rows:
+        return
+
+    if output_mode == "json":
+        print(json.dumps(
+            [
+                {"companions": r[0].split(","), "path": r[1],
+                 "ephemeralId": r[2], "status": r[3]}
+                for r in rows
+            ],
+            indent=2,
+        ))
+    else:
+        max_c = max(len(r[0]) for r in rows)
+        max_path = max(len(r[1]) for r in rows)
+        max_eid = max(len(r[2]) for r in rows)
+        for companions_label, path, ephemeral_id, status in rows:
+            print(f"{pad_right(companions_label, max_c)}\t{pad_right(path, max_path)}\t{pad_right(ephemeral_id, max_eid)}\t{status}")
+
+
+def run_sister_link_clear(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+) -> None:
+    """Delete all ephemeral sister troves currently registered on the server."""
+    server_state = _get_server_sisters(base, bearer, extra_headers, debug)
+    if not server_state:
+        print("morsor-cli: sister-link clear: nothing to clear", file=sys.stderr)
+        return
+    for trove_id, entries in server_state.items():
+        for entry in entries:
+            ephemeral_id = entry.get("ephemeralId")
+            if ephemeral_id:
+                print(f"morsor-cli: sister-link clear: deleting {ephemeral_id} (sister of {trove_id!r})", file=sys.stderr)
+                _delete_ephemeral_trove(base, bearer, extra_headers, debug, ephemeral_id)
+    print("morsor-cli: sister-link clear: done", file=sys.stderr)
+
+
+def run_troves_reload(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+) -> None:
+    """POST /api/troves/reload — trigger a full trove data reload on the server."""
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/troves/reload"
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, data=b"", headers=headers, method="POST")
+    if debug:
+        print(f"[debug] POST {url}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            _ = resp.read()
+        print("morsor-cli: troves reload: done")
+    except HTTPError as e:
+        die(f"troves reload failed: HTTP {e.code}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+
+
+def run_local_trove_list(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+) -> None:
+    """List all CLI-created ephemeral troves from GET /api/troves."""
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/troves"
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, headers=headers)
+    if debug:
+        print(f"[debug] GET {url}", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as e:
+        die(f"GET /api/troves failed: HTTP {e.code}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    if output_mode == "json":
+        sys.stdout.write(raw)
+        if raw and not raw.endswith("\n"):
+            print()
+        return
+    try:
+        arr = json.loads(raw)
+    except json.JSONDecodeError:
+        die("GET /api/troves: could not parse JSON response")
+    rows = [
+        (str(o.get("id", "")), str(o.get("count", "")), str(o.get("name", "")))
+        for o in arr
+        if isinstance(o, dict) and o.get("cliCreated")
+    ]
+    if not rows:
+        print("No local ephemeral troves registered.")
+        return
+    max_id = max(len(r[0]) for r in rows)
+    max_c = max(len(r[1]) for r in rows)
+    for tid, cnt, name in rows:
+        print(f"{pad_right(tid, max_id)}\t{pad_right(cnt, max_c)}\t{name}")
+
+
+def run_local_trove_delete(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    trove_id: str,
+) -> None:
+    """Delete a specific ephemeral trove by ID."""
+    _delete_ephemeral_trove(base, bearer, extra_headers, debug, trove_id)
+    print(f"Deleted ephemeral trove: {trove_id}")
+
+
+def run_local_rename(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    trove_id: str,
+    new_name: str,
+) -> None:
+    """Rename an ephemeral trove (sister or plain local) via PATCH /api/ephemeral-troves/{id}."""
+    if not trove_id or not trove_id.strip():
+        die("local rename requires a trove ID")
+    if not new_name or not new_name.strip():
+        die("local rename requires a new name")
+    token = bearer
+    url = strip_trailing_slash(base) + "/api/ephemeral-troves/" + urllib.parse.quote(trove_id.strip(), safe="")
+    body = json.dumps({"displayName": new_name.strip()}).encode("utf-8")
+    headers: dict[str, str] = {**_DEFAULT_HEADERS, "Content-Type": "application/json"}
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
+    req = urllib.request.Request(url, data=body, method="PATCH", headers=headers)
+    try:
+        urllib.request.urlopen(req, timeout=30)
+    except HTTPError as e:
+        if e.code == 404:
+            die(f"ephemeral trove not found: {trove_id}")
+        die(f"rename failed: HTTP {e.code} {e.read().decode(errors='replace')}")
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    print(f"Renamed {trove_id!r} → {new_name.strip()!r}")
+
+
+def run_local_command(
+    args: list[str],
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+    show_headers: bool = False,
+    local_trove_name_override: str | None = None,
+) -> None:
+    if not args:
+        die("local requires a subcommand: sister-link, trove, list, rename")
+    subcommand = args[0].lower()
+    if subcommand in ("sister-link", "sister-links"):
+        if len(args) < 2:
+            die("local sister-link requires a subcommand: load, list, clear")
+        sub = args[1].lower().replace("_", "-")
+        if sub in ("load", "reload", "refresh-all"):
+            run_sister_link_create(base, bearer, extra_headers, debug, output_mode)
+        elif sub == "list":
+            run_sister_link_list(base, bearer, extra_headers, debug, output_mode)
+        elif sub == "clear":
+            run_sister_link_clear(base, bearer, extra_headers, debug)
+        else:
+            die(f"unknown subcommand: local sister-link {sub!r}  (expected: load, list, clear)")
+    elif subcommand in ("trove", "troves"):
+        if len(args) < 2:
+            die(f"local {subcommand} requires a subcommand: create, delete")
+        sub = args[1].lower()
+        if sub == "create":
+            run_local_trove(
+                base, bearer, extra_headers, show_headers, debug, output_mode,
+                ["local trove create"] + args[2:],
+                local_trove_name_override,
+            )
+        elif sub == "delete":
+            if len(args) < 3:
+                die("local trove delete requires a trove ID")
+            run_local_trove_delete(base, bearer, extra_headers, debug, args[2])
+        else:
+            die(f"unknown subcommand: local {subcommand} {sub!r}  (expected: create, delete)")
+    elif subcommand == "list":
+        run_local_trove_list(base, bearer, extra_headers, debug, output_mode)
+    elif subcommand == "sister-link-of":
+        if len(args) < 2:
+            die("local sister-link-of requires a companion trove ID")
+        run_sister_link_of(
+            base, bearer, extra_headers, show_headers, debug, output_mode,
+            args[1:],
+            local_trove_name_override,
+        )
+    elif subcommand in ("aliases", "alias"):
+        aliases = _load_merged_trove_aliases(base, bearer, extra_headers, debug)
+        if not aliases:
+            print("(no trove aliases configured — check MORSOR_PROPERTIES_FILE or the server's trove groups)")
+        else:
+            for alias, ids in sorted(aliases.items()):
+                print(f"{alias}\t{', '.join(ids)}")
+    elif subcommand == "rename":
+        if len(args) < 3:
+            die("local rename requires a trove ID and a new name")
+        run_local_rename(base, bearer, extra_headers, debug, args[1], args[2])
+    else:
+        die(f"unknown local subcommand: {subcommand!r}  (expected: sister-link, trove, troves, list, aliases, rename)")
+
+
+def _cli_auth_headers(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    *,
+    json_body: bool = False,
+) -> tuple[str | None, dict[str, str]]:
+    token = bearer
+    headers: dict[str, str] = dict(_DEFAULT_HEADERS)
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    if token and token.strip():
+        headers["Authorization"] = "Bearer " + token.strip()
+    for h in extra_headers:
+        if ":" not in h or h.index(":") <= 0:
+            die(f"header must be Name: value, got: {h}")
+        name, value = h.split(":", 1)
+        headers[name.strip()] = value.strip()
+    return token, headers
+
+
+def _http_json(
+    base: str,
+    method: str,
+    path: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    body_obj: dict | None = None,
+    *,
+    ok_empty: bool = False,
+    timeout: int = 60,
+) -> Any:
+    """JSON HTTP helper. Returns parsed JSON, or None when ok_empty and body is empty."""
+    _, headers = _cli_auth_headers(base, bearer, extra_headers, json_body=body_obj is not None)
+    url = strip_trailing_slash(base) + path
+    data = None if body_obj is None else json.dumps(body_obj).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    if debug:
+        print(f"[debug] {method} {url}", file=sys.stderr)
+    status: int | None = None
+    raw = ""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+            raw = resp.read().decode("utf-8", errors="replace")
+            if ok_empty and (not raw or not raw.strip()):
+                return None
+            if not raw or not raw.strip():
+                return None
+            return json.loads(raw)
+    except HTTPError as e:
+        status = e.code
+        raw = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        if e.code == 409:
+            msg = raw.strip() or "resource already exists (e.g. duplicate normalized title)"
+            die(f"conflict: {msg} (HTTP 409)", code=1)
+        if e.code == 404:
+            die(f"not found: {path} (HTTP 404)", code=1)
+        if e.code == 400:
+            try:
+                err_obj = json.loads(raw)
+                if isinstance(err_obj, dict) and err_obj.get("error"):
+                    die(str(err_obj["error"]), code=1)
+            except (json.JSONDecodeError, KeyError):
+                pass
+            die(f"bad request: HTTP 400 {raw.strip()}", code=1)
+        die(f"{method} {path} failed: HTTP {e.code} {raw.strip()}", code=1)
+    except URLError as e:
+        die(_server_unreachable(base, e))
+    except json.JSONDecodeError:
+        if debug:
+            print(f"[debug] response body ({len(raw)} bytes):", file=sys.stderr)
+            print(raw, file=sys.stderr)
+        looks_html = raw.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
+        hint = (
+            " — response looks like an HTML page, not JSON; the server (or a proxy in "
+            "front of it) may not be routing this endpoint correctly. Re-run with -v to see the full body."
+            if looks_html and not debug
+            else " Re-run with -v to see the full body."
+            if not debug
+            else ""
+        )
+        preview = raw.strip().replace("\n", " ")[:200]
+        die(
+            f"{method} {path}: could not parse JSON response "
+            f"(HTTP {status if status is not None else 'unknown'}){hint} "
+            f"body preview: {preview!r}"
+        )
+
+
+def _resolve_dynamic_trove_id(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    trove_ref: str,
+) -> tuple[str, str]:
+    """Resolve a dynamic trove id or display name → (troveId, name)."""
+    ref = (trove_ref or "").strip()
+    if not ref:
+        die("dynamic item: trove id or name is required")
+    rows = _http_json(base, "GET", "/api/troves", bearer, extra_headers, debug)
+    if not isinstance(rows, list):
+        die("GET /api/troves: expected a JSON array")
+    dynamic = [
+        o for o in rows
+        if isinstance(o, dict) and o.get("dynamic") is True
+    ]
+    by_id = [o for o in dynamic if str(o.get("id", "")) == ref]
+    if by_id:
+        return str(by_id[0]["id"]), str(by_id[0].get("name") or by_id[0]["id"])
+    needle = ref.casefold()
+    by_name = [
+        o for o in dynamic
+        if str(o.get("name") or "").casefold() == needle
+    ]
+    if len(by_name) == 1:
+        return str(by_name[0]["id"]), str(by_name[0].get("name") or by_name[0]["id"])
+    if len(by_name) > 1:
+        die(f"ambiguous dynamic trove name {ref!r}: {[o.get('id') for o in by_name]}")
+    # Helpful hint if they named a non-dynamic trove.
+    any_match = [
+        o for o in rows
+        if isinstance(o, dict)
+        and (str(o.get("id", "")) == ref or str(o.get("name") or "").casefold() == needle)
+    ]
+    if any_match:
+        die(f"{ref!r} is not a dynamic trove (only dynamic troves support item add/delete)")
+    die(f"unknown dynamic trove: {ref!r}")
+
+
+def _extract_file_flag(args: list[str], usage: str) -> tuple[str | None, list[str]]:
+    """Pull an optional -f/--file VALUE out of args; its presence is what makes an
+    add/delete a bulk request. Returns (file_arg, remaining_args). VALUE "-" means stdin.
+    """
+    remaining: list[str] = []
+    file_arg: str | None = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-f", "--file"):
+            if file_arg is not None:
+                die(f"-f/--file may only be given once\nusage: {usage}")
+            if i + 1 >= len(args):
+                die(f"-f/--file requires a value (a path, or - for stdin)\nusage: {usage}")
+            file_arg = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("-f="):
+            file_arg = a[len("-f="):]
+            i += 1
+            continue
+        if a.startswith("--file="):
+            file_arg = a[len("--file="):]
+            i += 1
+            continue
+        remaining.append(a)
+        i += 1
+    return file_arg, remaining
+
+
+def _read_titles_from_file_or_stdin(file_arg: str) -> tuple[list[str], str]:
+    """Read one-title-per-line from a path, or stdin when file_arg == '-'."""
+    if file_arg == "-":
+        lines = sys.stdin.read().splitlines()
+        input_label = "stdin"
+    else:
+        input_file = Path(file_arg).resolve()
+        if not input_file.is_file():
+            die(f"not a file: {input_file}")
+        lines = input_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        input_label = f"file {input_file}"
+    titles = [line.strip() for line in lines if line.strip()]
+    return titles, input_label
+
+
+def run_dynamic_item_add(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+    trove_ref: str,
+    title: str,
+) -> None:
+    trove_id, trove_name = _resolve_dynamic_trove_id(
+        base, bearer, extra_headers, debug, trove_ref
+    )
+    title = (title or "").strip()
+    if not title:
+        die("dynamic item add requires a non-empty title")
+    path = "/api/dynamic-troves/" + urllib.parse.quote(trove_id, safe="") + "/items"
+    reg = _http_json(
+        base, "POST", path, bearer, extra_headers, debug, body_obj={"title": title}
+    )
+    if not isinstance(reg, dict):
+        die("POST item: unexpected response")
+    if output_mode in ("json", "yaml"):
+        print_document_body(json.dumps(reg), output_mode if output_mode == "yaml" else "json")
+    else:
+        print(
+            f"Added {reg.get('title')!r} to dynamic trove "
+            f"{trove_name!r} ({trove_id})"
+        )
+
+
+def run_dynamic_item_add_bulk(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+    trove_ref: str,
+    file_arg: str,
+) -> None:
+    """Bulk-add titles from a file or stdin (one per line) in a single API request.
+
+    Titles that already exist in the trove (normalized match), or that duplicate an
+    earlier line in the same request, are skipped; after the request finishes they
+    are listed on stderr.
+    """
+    titles, input_label = _read_titles_from_file_or_stdin(file_arg)
+    if not titles:
+        die(f"dynamic item add -f: no non-empty titles in {input_label}")
+
+    trove_id, trove_name = _resolve_dynamic_trove_id(
+        base, bearer, extra_headers, debug, trove_ref
+    )
+    path = (
+        "/api/dynamic-troves/"
+        + urllib.parse.quote(trove_id, safe="")
+        + "/items/bulk"
+    )
+    result = _http_json(
+        base,
+        "POST",
+        path,
+        bearer,
+        extra_headers,
+        debug,
+        body_obj={"titles": titles},
+        timeout=max(60, min(600, 30 + len(titles) // 50)),
+    )
+    if not isinstance(result, dict):
+        die("POST items/bulk: unexpected response")
+    loaded = int(result.get("loaded") or 0)
+    duplicate_titles = result.get("duplicates") or []
+    if not isinstance(duplicate_titles, list):
+        die("POST items/bulk: unexpected duplicates field")
+    duplicate_titles = [str(t) for t in duplicate_titles]
+
+    if output_mode in ("json", "yaml"):
+        payload = {
+            "troveId": trove_id,
+            "name": trove_name,
+            "loaded": loaded,
+            "duplicateCount": len(duplicate_titles),
+            "duplicates": duplicate_titles,
+        }
+        print_document_body(json.dumps(payload), output_mode if output_mode == "yaml" else "json")
+    else:
+        print(
+            f"Added {loaded} title(s) to dynamic trove "
+            f"{trove_name!r} ({trove_id}) from {input_label}"
+        )
+
+    if duplicate_titles:
+        print(
+            f"morsor-cli: warning: skipped {len(duplicate_titles)} title(s) already in "
+            f"dynamic trove {trove_name!r}:",
+            file=sys.stderr,
+        )
+        for dup in duplicate_titles:
+            print(dup, file=sys.stderr)
+        print("--- End of duplicate item list---", file=sys.stderr)
+
+    if loaded == 0:
+        die(
+            f"dynamic item add -f: no titles added to dynamic trove {trove_name!r}",
+            code=1,
+        )
+
+
+def run_dynamic_item_delete(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    trove_ref: str,
+    title: str,
+) -> None:
+    trove_id, trove_name = _resolve_dynamic_trove_id(
+        base, bearer, extra_headers, debug, trove_ref
+    )
+    title = (title or "").strip()
+    if not title:
+        die("dynamic item delete requires a title")
+    path = (
+        "/api/dynamic-troves/"
+        + urllib.parse.quote(trove_id, safe="")
+        + "/items?"
+        + urllib.parse.urlencode({"title": title})
+    )
+    _http_json(base, "DELETE", path, bearer, extra_headers, debug, ok_empty=True)
+    print(f"Deleted {title!r} from dynamic trove {trove_name!r} ({trove_id})")
+
+
+def run_dynamic_item_delete_bulk(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+    trove_ref: str,
+    file_arg: str,
+) -> None:
+    """Bulk-delete titles from a file or stdin (one per line) in a single API request.
+
+    Titles that aren't currently in the trove (normalized match) are skipped; after
+    the request finishes they are listed on stderr.
+    """
+    titles, input_label = _read_titles_from_file_or_stdin(file_arg)
+    if not titles:
+        die(f"dynamic item delete -f: no non-empty titles in {input_label}")
+
+    trove_id, trove_name = _resolve_dynamic_trove_id(
+        base, bearer, extra_headers, debug, trove_ref
+    )
+    path = (
+        "/api/dynamic-troves/"
+        + urllib.parse.quote(trove_id, safe="")
+        + "/items/bulk-delete"
+    )
+    result = _http_json(
+        base,
+        "POST",
+        path,
+        bearer,
+        extra_headers,
+        debug,
+        body_obj={"titles": titles},
+        timeout=max(60, min(600, 30 + len(titles) // 50)),
+    )
+    if not isinstance(result, dict):
+        die("POST items/bulk-delete: unexpected response")
+    removed = int(result.get("removed") or 0)
+    not_found_titles = result.get("notFound") or []
+    if not isinstance(not_found_titles, list):
+        die("POST items/bulk-delete: unexpected notFound field")
+    not_found_titles = [str(t) for t in not_found_titles]
+
+    if output_mode in ("json", "yaml"):
+        payload = {
+            "troveId": trove_id,
+            "name": trove_name,
+            "removed": removed,
+            "notFoundCount": len(not_found_titles),
+            "notFound": not_found_titles,
+        }
+        print_document_body(json.dumps(payload), output_mode if output_mode == "yaml" else "json")
+    else:
+        print(
+            f"Removed {removed} title(s) from dynamic trove "
+            f"{trove_name!r} ({trove_id}) per {input_label}"
+        )
+
+    if not_found_titles:
+        print(
+            f"morsor-cli: warning: {len(not_found_titles)} title(s) not found in "
+            f"dynamic trove {trove_name!r}:",
+            file=sys.stderr,
+        )
+        for t in not_found_titles:
+            print(t, file=sys.stderr)
+        print("--- End of not-found item list---", file=sys.stderr)
+
+    if removed == 0:
+        die(
+            f"dynamic item delete -f: no titles removed from dynamic trove {trove_name!r}",
+            code=1,
+        )
+
+
+def run_dynamic_command(
+    args: list[str],
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+) -> None:
+    if not args:
+        die("dynamic requires a subcommand: item")
+    subcommand = args[0].lower()
+    if subcommand in ("item", "items"):
+        if len(args) < 2:
+            die(f"dynamic {subcommand} requires a subcommand: add, delete")
+        op = args[1].lower()
+        if op == "add":
+            if len(args) < 3:
+                die("usage: morsor-cli dynamic item add <trove-id-or-name> <title...> | -f FILE")
+            trove_ref = args[2]
+            usage = "morsor-cli dynamic item add <trove-id-or-name> <title...> | -f FILE"
+            file_arg, rest = _extract_file_flag(args[3:], usage)
+            if file_arg is not None:
+                if rest:
+                    die(f"dynamic item add: no title expected alongside -f\nusage: {usage}")
+                run_dynamic_item_add_bulk(
+                    base, bearer, extra_headers, debug, output_mode, trove_ref, file_arg
+                )
+            else:
+                if not rest:
+                    die(f"usage: {usage}")
+                title = " ".join(rest).strip()
+                run_dynamic_item_add(
+                    base, bearer, extra_headers, debug, output_mode, trove_ref, title
+                )
+        elif op in ("delete", "del", "rm", "remove"):
+            if len(args) < 3:
+                die("usage: morsor-cli dynamic item delete <trove-id-or-name> <title...> | -f FILE")
+            trove_ref = args[2]
+            usage = "morsor-cli dynamic item delete <trove-id-or-name> <title...> | -f FILE"
+            file_arg, rest = _extract_file_flag(args[3:], usage)
+            if file_arg is not None:
+                if rest:
+                    die(f"dynamic item delete: no title expected alongside -f\nusage: {usage}")
+                run_dynamic_item_delete_bulk(
+                    base, bearer, extra_headers, debug, output_mode, trove_ref, file_arg
+                )
+            else:
+                if not rest:
+                    die(f"usage: {usage}")
+                title = " ".join(rest).strip()
+                run_dynamic_item_delete(
+                    base, bearer, extra_headers, debug, trove_ref, title
+                )
+        else:
+            die(
+                f"unknown subcommand: dynamic {subcommand} {op!r}  "
+                f"(expected: add, delete)"
+            )
+    else:
+        die(f"unknown dynamic subcommand: {subcommand!r}  (expected: item)")
+
+
+MORSOR_CLI_MAN_PAGE = """
+MORSOR-CLI(1)                    User Commands                    MORSOR-CLI(1)
+
+NAME
+       morsor-cli — HTTP client for the Morsor search API
+
+REQUIREMENTS
+
+       Python 3 stdlib only
+
+SYNOPSIS
+       morsor-cli [--help | --man]
+
+       morsor-cli [OPTIONS] login
+
+       morsor-cli [OPTIONS] [<action>] [--key value | -k value | --key=value ...]
+                  [query text...]
+
+    morsor-cli [OPTIONS] local trove create [FILE]
+    morsor-cli [OPTIONS] local trove delete <trove-id>
+    morsor-cli [OPTIONS] local list
+
+    morsor-cli [OPTIONS] dynamic item add <trove> <title...>
+    morsor-cli [OPTIONS] dynamic item add <trove> -f FILE
+    morsor-cli [OPTIONS] dynamic item delete <trove> <title...>
+    morsor-cli [OPTIONS] dynamic item delete <trove> -f FILE
+
+       morsor-cli [OPTIONS] METHOD PATH [-- querystring]
+
+DESCRIPTION
+       morsor-cli calls the backend under -b/--base (default http://localhost:8080).
+       Set MORSOR_CLI_BASE_URL to override the default base URL. When neither -b/
+       --base nor MORSOR_CLI_BASE_URL is given, morsor-cli warns on stderr that it
+       is falling back to the localhost default, so a misconfigured (or entirely
+       unconfigured) target is never silent. To point at a real server:
+
+              export MORSOR_CLI_BASE_URL=https://your-server.example.com
+
+       or pass -b/--base on each invocation.
+
+       Authenticated servers: use login (session cookie jar) or -T/--token with a
+       Bearer API token.
+
+THREE WAYS TO SEARCH
+       The backend exposes three related operations; pick the matching action:
+
+       search (default)
+              Full-text search over one or more troves (lists). Use --trove (repeat
+              or comma-separated via -t) to restrict troves; optional --query; page
+              with -P/--page and -S/--size/--pageSize. Hits are ranked matches across
+              the selected troves.
+
+       dups, duplicates
+              Cross-trove duplicate (near-duplicate) analysis. Requires
+              --primaryTrove / -p: items in that trove are matched against the
+              --compareTrove / -c values. Optional query narrows primary items.
+              When -c is omitted, the primary is compared against all other troves
+              (every trove except the primary). Pagination: -P, -S (server caps
+              duplicates/uniques page size at 500).
+
+       uniques, unique
+              Converse of duplicates: items in the primary trove that have no good
+              match in the compare troves, for the optional query. Same primary/
+              compare parameters and same default (-c omitted = all troves except
+              the primary); same 500 cap on page size.
+
+INLINE ITEMS: THE "-" TROVE
+       Anywhere a trove id is accepted (-t/--trove, -p/--primary, -c/--compare) you
+       may use "-" to mean "the items read from --items FILE, or from stdin when
+       --items is omitted" (one title per line). The CLI registers those items as a
+       temporary trove on the server, runs your request, and deletes the temporary
+       trove afterward. This makes "multisearch" just a normal dups/uniques/search:
+
+         dups -p -                 duplicates of your pasted list vs all other troves
+         dups -p - -c vinyl,CDs    duplicates of your list vs vinyl and CDs
+         dups -p - -c -            duplicates WITHIN your list (self-compare)
+         uniques -p - -c jazz      items in your list with no match in jazz
+         search -t -               full-text search restricted to your list
+
+SISTER-LINK TROVES (DIRECTORY SCAN)
+       local sister-link load
+
+                   Reconciles the server index with the directories listed in
+                   MORSOR_PROPERTIES_FILE (a YAML or JSON config file).  For
+                   each configured sister: any existing ephemeral trove for
+                   that sister is deleted and a fresh one is registered from
+                   the current directory contents (one item per file/directory
+                   found one level deep).  Ephemeral troves in the saved state
+                   that are no longer in the config are also deleted (orphan
+                   cleanup).  Safe to run repeatedly — always produces a clean,
+                   up-to-date result.
+
+                   After create, any search on a configured non-ephemeral trove
+                   automatically includes its sister-link results, and the
+                   API response includes a "caveats" field noting the expansion.
+
+       local sister-link list
+
+                   Prints all configured sisters with their upload status
+                   (Not Uploaded / Uploaded on <timestamp>), ephemeral trove
+                   ID, and directory path.  Queries the server for live state.
+                   Troves not in the config are not shown.
+
+       local sister-link clear
+
+                   Deletes every ephemeral trove recorded in the state file
+                   and resets the state.  Subsequent searches on the
+                   non-ephemeral troves will no longer include sister-link
+                   results until the next create.
+
+       Config is read from the file pointed to by MORSOR_PROPERTIES_FILE:
+
+           morsor:
+             local:
+               sisters:
+               - trove-id: synology-series
+                 path: "/path/to/series/directory"
+
+       Supports JSON (.json) natively; YAML requires PyYAML (pip install pyyaml).
+
+       A state file is written alongside the config file (same stem, extension
+       .state.json) so that the next create knows which ephemeral IDs to replace.
+
+EPHEMERAL TROVES (LINE INPUT)
+       local trove create [FILE]
+
+                   Reads item titles one-per-line from FILE, or from stdin when
+                   FILE is omitted. POSTs those items to the server as an
+                   ephemeral trove and prints the assigned trove id and display
+                   name. Accepts --name NAME to override the generated display
+                   name.
+
+       local trove delete <trove-id>
+
+                   Deletes the ephemeral trove with the given id. Prints a
+                   confirmation on success.
+
+       local list
+
+                   Lists all CLI-created ephemeral troves currently registered
+                   on the server (id, item count, display name).
+
+       • Trove id is server-generated: local-<uuid> (you do not choose it).
+       • Display name is FILE’s absolute path, or “stdin” when reading from stdin.
+       • Ephemeral troves are merged into the index with persisted troves and
+         survive reload of trove data on the server; they are in-memory and are
+         lost on JVM restart.
+
+       Use the printed trove id like any other trove: search --trove=local-...,
+       dups -p local-... -c some-other-trove, etc.
+
+OPTIONS
+       -b, --base URL
+              API base (no trailing slash). Default: http://localhost:8080 unless
+              MORSOR_CLI_BASE_URL is set.
+
+       -T, --token TOKEN
+              Send Authorization: Bearer TOKEN (omit for cookie-only login flow).
+
+       -t, --troves ID[,ID...]
+              Restrict the request to one or more trove IDs (comma-delimited).
+              Repeatable: -t vinyl -t jazz is the same as -t vinyl,jazz.
+              Can appear anywhere on the command line (before or after the action).
+              Use "-" as an id to mean the inline items (see INLINE ITEMS above).
+
+       -p, --primary ID
+              Primary trove for dups/uniques (sets primaryTrove query parameter).
+              May be "-" for inline items.
+
+       -c, --compare ID[,ID...]
+              Compare trove(s) for dups/uniques (sets compareTrove; repeatable).
+              May include "-" for inline items (e.g. -c - for self-compare).
+              When omitted, defaults to all troves except the primary.
+
+       --items PATH
+              File of inline item titles (one per line) used by the "-" trove.
+              When "-" is used without --items, items are read from stdin.
+
+       -o, --output json|yaml|text
+              json: raw response body. text: abbreviated tables/lines for search,
+              troves, duplicates, uniques.
+
+       -H, --header 'Name: value'
+              Extra request header (repeatable).
+
+       -F, --file PATH
+              POST body from file (only with POST).
+
+    --name NAME
+        local trove create only: override generated display name for the uploaded
+        ephemeral trove.
+
+       -i, --include-headers
+              Print response status and headers before the body.
+
+       -v, --debug
+              Log request URL and headers on stderr.
+
+       -V, --version
+              Print the CLI version (the last git commit of the repo) and exit.
+
+ENVIRONMENT
+       MORSOR_CLI_BASE_URL     Default base URL (-b overrides). If unset (and -b is
+                              not passed), morsor-cli falls back to
+                              http://localhost:8080 and prints a warning to stderr
+                              each run. Set it once (e.g. in your shell profile) to
+                              silence the warning and stop targeting localhost:
+                                export MORSOR_CLI_BASE_URL=https://your-server.example.com
+       MORSOR_PROPERTIES_FILE  Path to YAML/JSON config. Used for sister-link and
+                              for trove aliases (morsor.trove-aliases). Local aliases are
+                              merged with server-side trove groups (GET /api/trove-groups);
+                              on an id clash the local definition wins and a warning is
+                              printed to stderr.
+
+ACTIONS
+       search                           GET /api/search (default)
+       dup, dups, duplicate, duplicates GET /api/search/duplicates
+       unique, uniques                  GET /api/search/uniques
+       trove, troves                    GET /api/troves
+       troves get <id>                  GET /api/troves/{id} (full trove document; text mode prints YAML)
+       troves reload                    POST /api/troves/reload (reload trove data)
+       troves stale, troves sync-state  GET /api/troves/sync-state (troves changed since last
+                                        reload? lists changed trove ids; exits 3 when stale)
+       status                           GET /api/status
+       local sister-link load    Reconcile sister-link troves from config (see above).
+       local sister-link list    List configured sister-links and their upload status.
+       local sister-link clear   Delete all ephemeral sister-link troves.
+       local trove create     Register line input as an ephemeral trove (see above).
+                              Accepts optional --name NAME.
+       local trove delete <id> Delete an ephemeral trove by id.
+       local list              List all CLI-created ephemeral troves.
+       local aliases           Print trove aliases: local config merged with server-side
+                              trove groups (local wins on id clashes; see ENVIRONMENT).
+       local rename <id> <name> Rename any ephemeral trove (sister or local).
+       dynamic item add <trove> <title...>
+                              Add a title to a DB-backed dynamic trove (trove id or name).
+       dynamic item add <trove> -f FILE
+                              Bulk-add titles (one per line) from FILE, or stdin when
+                              FILE is "-", in a single API request. Titles already in
+                              the trove (normalized match) are skipped; after the
+                              request finishes, every skipped duplicate is listed on
+                              stderr.
+       dynamic item delete <trove> <title...>
+                              Delete a dynamic-trove item by title (normalized match:
+                              case-insensitive, collapsed whitespace).
+       dynamic item delete <trove> -f FILE
+                              Bulk-delete titles (one per line) from FILE, or stdin when
+                              FILE is "-", in a single API request. Titles not currently
+                              in the trove (normalized match) are skipped; after the
+                              request finishes, every skipped title is listed on stderr.
+       login                  Authenticate; save token to ~/.morsor/session-token.json
+                              and print export MORSOR_CLI_TOKEN=… for shell use. Each
+                              login mints a new token named after this machine's
+                              hostname, without revoking tokens from other machines —
+                              this is what lets morsor-cli run authenticated on more
+                              than one machine at once.
+       logout                 Revoke this machine's token; delete
+                              ~/.morsor/session-token.json and print unset MORSOR_CLI_TOKEN
+       logout --all           Revoke every token for this account, on every machine
+
+SHORTHAND PARAMETERS (after an action)
+       Keys are normalized for convenience, e.g. -p → primaryTrove, -c →
+       compareTrove, -t/--trove → trove (repeatable). Use -- query after METHOD
+       PATH for raw key=value pairs.
+
+       q, query          Search query string (naked words append to query)
+       p, primary        primaryTrove (duplicates/uniques)
+       c, compare        compareTrove (repeat; multiple compare troves)
+       t, trove          trove constraint (search); comma-separated ok
+       P, page           page (0-based)
+       S, size, pageSize size (page length)
+       s, sortBy         sort field
+       d, sortDir        sort direction
+
+RAW HTTP
+       morsor-cli GET /api/search -- query=*&page=0&size=10
+
+       After --, each argument must be key=value; joined with & for the query string.
+
+EXAMPLES
+       List all troves:
+
+              ./scripts/morsor-cli troves
+
+       Search the vinyl trove for artists matching “King Gizzard”:
+
+              ./scripts/morsor-cli search --trove=vinyl --query='King Gizzard'
+
+    Reconcile sister-link troves from config (MORSOR_PROPERTIES_FILE must be set):
+
+        MORSOR_PROPERTIES_FILE=~/.morsor.yaml ./scripts/morsor-cli local sister-link load
+
+       Register from a file (one title per line):
+
+              ./scripts/morsor-cli local trove create /path/to/titles.txt
+
+       Register from stdin:
+
+              cat /path/to/titles.txt | ./scripts/morsor-cli local trove create
+
+       Override the generated trove name:
+
+              ./scripts/morsor-cli local trove create --name "My Temp List" /path/to/titles.txt
+
+       Delete an ephemeral trove:
+
+              ./scripts/morsor-cli local trove delete local-e980f196-ae1c-4c82-9f9f-a3e5b8e06920
+
+       List CLI-created ephemeral troves:
+
+              ./scripts/morsor-cli local list
+
+       Add / load / delete titles on a dynamic (DB-backed) trove:
+
+              ./scripts/morsor-cli dynamic item add my-list "Hello World"
+              ./scripts/morsor-cli dynamic item add my-list -f /path/to/titles.txt
+              cat /path/to/titles.txt | ./scripts/morsor-cli dynamic item add my-list -f -
+              ./scripts/morsor-cli dynamic item delete my-list "Hello World"
+              ./scripts/morsor-cli dynamic item delete my-list -f /path/to/titles.txt
+              cat /path/to/titles.txt | ./scripts/morsor-cli dynamic item delete my-list -f -
+
+       Duplicates: primary is ephemeral local trove; compare against vinyl and CDs;
+       large page; JSON to jq (titles of primary rows):
+
+              ./scripts/morsor-cli dups -S 10000 \\
+                --primaryTrove=local-e980f196-ae1c-4c82-9f9f-a3e5b8e06920 \\
+                --compareTrove=vinyl --compareTrove=CDs -o json \\
+                | jq -r '.rows[].primary.title'
+
+       Inline items ("-" trove): match a list of titles (from a file or stdin)
+       against troves without registering a trove first. The CLI registers a
+       temporary trove, runs the request, then deletes it.
+
+              ./scripts/morsor-cli dups -p - --items /path/to/titles.txt -c vinyl,CDs
+
+              cat /path/to/titles.txt | ./scripts/morsor-cli dups -p - -c vinyl -o json \\
+                | jq -r '.rows[].primary.title'
+
+       Find duplicates within the list itself (self-compare), or vs all troves:
+
+              cat /path/to/titles.txt | ./scripts/morsor-cli dups -p - -c -
+              cat /path/to/titles.txt | ./scripts/morsor-cli dups -p -
+
+       Verbose raw search request:
+
+              ./scripts/morsor-cli -v -b http://localhost:8080 GET /api/search -- \\
+                query=*&page=0&size=10
+
+SEE ALSO
+       https://github.com/carlschuyler/morsor
+
+""".strip()
+
+
+def run_troves_sync_state(
+    base: str,
+    bearer: str | None,
+    extra_headers: list[str],
+    debug: bool,
+    output_mode: str,
+) -> None:
+    """GET /api/troves/sync-state — report whether trove sources changed since the last reload.
+
+    Exits 3 when stale so scripts can do: morsor-cli troves stale || morsor-cli troves reload
+    """
+    data = _http_json(base, "GET", "/api/troves/sync-state", bearer, extra_headers, debug)
+    if not isinstance(data, dict):
+        die(f"troves sync-state: unexpected response: {data!r}")
+    stale = bool(data.get("stale"))
+    if output_mode != "text":
+        dump_parsed_body(data, output_mode)
+    elif not stale:
+        print("troves: up to date")
+    else:
+        ids = [t for t in (data.get("staleTroveIds") or "").split(",") if t.strip()]
+        print(f"troves: STALE (changes detected at {data.get('detectedAt')})")
+        for tid in ids:
+            print(f"  {tid}")
+        print("run: morsor-cli troves reload")
+    if stale:
+        sys.exit(3)
+
+
+def print_summary_usage() -> None:
+    print(
+        """
+USAGE SUMMARY
+
+  morsor-cli --help      # This message
+  morsor-cli --man       # Full manual (man-page style; use with a pager)
+  morsor-cli --version   # Print version (last git commit) and exit
+
+AUTH
+  morsor-cli [OPTIONS] login          # saves a per-machine token to ~/.morsor/session-token.json
+  morsor-cli [OPTIONS] logout         # revokes this machine's token and deletes the file
+  morsor-cli [OPTIONS] logout --all   # revokes every token for this account, all machines
+
+INFO
+  troves | status                     # List troves or server status
+  troves get <trove-id>               # Trove items as native JSON (from S3 source)
+  troves reload                       # Trigger a full trove data reload on the server
+  troves stale | sync-state           # Show whether troves changed since last reload (exit 3 if stale)
+
+SEARCH  [-t <trove,...>] [query text]
+  search                              # Full-text search (default action)
+
+  -t/--troves <id[,id...]>   Limit search to these troves (repeatable, comma-delimited)
+  query text                 Search terms for all troves
+  -o json|yaml               JSON or YAML output; troves get defaults to YAML in text mode
+
+COMPARE  -p <trove> [-c <trove>...] [query text]
+  dups | duplicates                   # cross-trove duplicate analysis
+  uniques                             # items unique to a trove
+
+  -p/--primary <id>          Primary trove (required)
+  -c/--compare <id[,id...]>  Compare trove(s) (repeatable, comma-delimited).
+                             Default when omitted: all troves except the primary.
+  query text                 Search terms for primary trove
+  -o json|yaml               JSON or YAML output; troves get defaults to YAML in text mode
+
+INLINE ITEMS  use "-" as a trove id  [--items FILE]
+  Anywhere a trove id is accepted (-t, -p, -c), "-" means the items read from
+  --items FILE, or from stdin when --items is omitted (one title per line).
+  The CLI registers them as a temporary trove, runs the request, then deletes it.
+
+  dups -p -                  # duplicates of your list vs all other troves
+  dups -p - -c -             # duplicates WITHIN your list (self-compare)
+  uniques -p - -c jazz       # items in your list not found in jazz
+
+LOCAL (EPHEMERAL) TROVES
+  local sister-link load                   # Reconcile all config-defined sister-links with server
+  local sister-link list                   # Show configured sister-links and upload status
+  local sister-link clear                  # Delete all sister-link ephemeral troves
+  local sister-link-of <trove-id> [FILE]   # Create an ad-hoc sister-link trove (no config needed)
+  local trove create [FILE]           # Register a file (or stdin) as an ephemeral trove
+  local trove delete <id>             # Delete an ephemeral trove by id
+  local list                          # List all CLI-created ephemeral troves
+  local aliases                       # Print trove aliases (local + server, local wins)
+  local rename <id> <new-name>        # Rename any ephemeral trove (sister or local)
+
+DYNAMIC (DB-BACKED) TROVES
+  dynamic item add <trove> <title...>     # Add a title (trove id or name)
+  dynamic item add <trove> -f FILE        # Bulk-add from file or stdin (- for stdin, one title/line)
+  dynamic item delete <trove> <title...>  # Delete by title
+  dynamic item delete <trove> -f FILE     # Bulk-delete from file or stdin (- for stdin, one title/line)
+
+ENV
+  MORSOR_CLI_BASE_URL      Default base URL (overridden by -b/--base)
+  MORSOR_CLI_TOKEN         Bearer token (used if ~/.morsor/session-token.json absent)
+  MORSOR_PROPERTIES_FILE   Config file; required for sister-link; also defines trove aliases
+
+Examples:
+  morsor-cli aliens
+  morsor-cli -t vinyl search 'King Gizzard'
+  morsor-cli -t vinyl -o json 'King Gizzard' | jq -r '.results[].title'
+  morsor-cli -p vinyl -c jazz dups
+  cat titles.txt | morsor-cli dups -p -                 # list vs all other troves
+  cat titles.txt | morsor-cli dups -p - -c -            # duplicates within the list
+  morsor-cli local sister-link load
+  morsor-cli local trove create /path/to/titles.txt
+  cat /path/to/titles.txt | morsor-cli local trove create
+  morsor-cli dynamic item add my-list "Hello World"
+  morsor-cli dynamic item add my-list -f /path/to/titles.txt
+  cat titles.txt | morsor-cli dynamic item add my-list -f -
+  morsor-cli dynamic item delete my-list "Hello World"
+  morsor-cli dynamic item delete my-list -f /path/to/titles.txt
+  cat titles.txt | morsor-cli dynamic item delete my-list -f -
+""".strip()
+    )
+
+
+def print_usage() -> None:
+    """Long-form manual (stdout) so: morsor-cli --man | less"""
+    print(MORSOR_CLI_MAN_PAGE)
+
+
+def main(argv: list[str]) -> None:
+    if not argv:
+        print_summary_usage()
+        sys.exit(0)
+    extra_headers: list[str] = []
+    base = "http://localhost:8080"
+    base_set_by_arg = False
+    bearer: str | None = None
+    bearer_from_arg = False
+    body_file: str | None = None
+    items_file: str | None = None
+    local_trove_name_override: str | None = None
+    output_mode = "text"
+    show_headers = False
+    debug = False
+    trove_filter: list[str] = []
+    primary_trove: str | None = None
+    compare_troves: list[str] = []
+    positional: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--man":
+            print_usage()
+            sys.exit(0)
+        if a in ("-h", "--help", "help"):
+            print_summary_usage()
+            sys.exit(0)
+        if a in ("-V", "--version", "version"):
+            print(f"morsor-cli {get_version()}")
+            sys.exit(0)
+        if a in ("-b", "--base"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            base = strip_trailing_slash(argv[i])
+            base_set_by_arg = True
+        elif a in ("-T", "--token"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            bearer = argv[i]
+            bearer_from_arg = True
+        elif a in ("-H", "--header"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            extra_headers.append(argv[i])
+        elif a in ("-F", "--file"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            body_file = argv[i]
+        elif a == "--items":
+            i += 1
+            if i >= len(argv):
+                die("missing value for --items")
+            items_file = argv[i]
+        elif a.startswith("--items="):
+            items_file = a.split("=", 1)[1]
+        elif a == "--name":
+            i += 1
+            if i >= len(argv):
+                die("missing value for --name")
+            val = argv[i].strip()
+            if not val:
+                die("--name requires a non-empty value")
+            local_trove_name_override = val
+        elif a.startswith("--name="):
+            val = a.split("=", 1)[1].strip()
+            if not val:
+                die("--name requires a non-empty value")
+            local_trove_name_override = val
+        elif a in ("-t", "--troves", "--trove"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            for part in argv[i].split(","):
+                t = part.strip()
+                if t:
+                    trove_filter.append(t)
+        elif a.startswith(("-t=", "--troves=", "--trove=")):
+            val = a.split("=", 1)[1]
+            for part in val.split(","):
+                t = part.strip()
+                if t:
+                    trove_filter.append(t)
+        elif a in ("-p", "--primary"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            primary_trove = argv[i].strip()
+        elif a.startswith(("-p=", "--primary=")):
+            primary_trove = a.split("=", 1)[1].strip()
+        elif a in ("-c", "--compare"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            for part in argv[i].split(","):
+                t = part.strip()
+                if t:
+                    compare_troves.append(t)
+        elif a.startswith(("-c=", "--compare=")):
+            val = a.split("=", 1)[1]
+            for part in val.split(","):
+                t = part.strip()
+                if t:
+                    compare_troves.append(t)
+        elif a in ("-o", "--output"):
+            i += 1
+            if i >= len(argv):
+                die(f"missing value for {argv[i - 1]}")
+            output_mode = normalize_output_mode(argv[i])
+        elif a in ("-i", "--include-headers"):
+            show_headers = True
+        elif a in ("-v", "--debug"):
+            debug = True
+        elif a == "--":
+            positional.append(a)
+            i += 1
+            while i < len(argv):
+                positional.append(argv[i])
+                i += 1
+            break
+        else:
+            positional.append(a)
+        i += 1
+
+    if not positional:
+        print_summary_usage()
+        sys.exit(0)
+
+    env_base = os.environ.get("MORSOR_CLI_BASE_URL")
+    if (not base_set_by_arg) and env_base and env_base.strip():
+        base = strip_trailing_slash(env_base.strip())
+    elif not base_set_by_arg:
+        print(
+            f"morsor-cli: no -b/--base given and MORSOR_CLI_BASE_URL is unset — "
+            f"defaulting to {base}\n"
+            f"morsor-cli: set MORSOR_CLI_BASE_URL or pass -b/--base to point elsewhere",
+            file=sys.stderr,
+        )
+
+    file_token = _load_session_token(base)
+    env_token = (os.environ.get("MORSOR_CLI_TOKEN") or "").strip()
+    bearer_source: str | None = None
+    if bearer:
+        bearer_source = "flag (-T/--token)"
+    elif file_token:
+        bearer = file_token
+        bearer_source = f"session file ({_SESSION_TOKEN_FILE})"
+    elif env_token:
+        bearer = env_token
+        bearer_source = "env (MORSOR_CLI_TOKEN)"
+
+    sources_available = sum([bool(bearer_from_arg), bool(file_token), bool(env_token)])
+    _first_cmd = positional[0].lower() if positional else ""
+    if bearer and bearer_source and sources_available > 1 and _first_cmd not in ("login", "logout"):
+        print(f"morsor-cli: using token from {bearer_source}", file=sys.stderr)
+
+    if is_local_command(positional[0]):
+        if body_file:
+            die("--file is not valid with local")
+        run_local_command(
+            positional[1:], base, bearer, extra_headers, debug, output_mode,
+            show_headers=show_headers,
+            local_trove_name_override=local_trove_name_override,
+        )
+        return
+
+    if is_dynamic_command(positional[0]):
+        if body_file:
+            die("--file is not valid with dynamic")
+        if local_trove_name_override is not None:
+            die("--name is not valid with dynamic")
+        run_dynamic_command(
+            positional[1:], base, bearer, extra_headers, debug, output_mode,
+        )
+        return
+
+    if local_trove_name_override is not None:
+        die("--name is only valid with local trove create")
+
+    if positional[0].lower() in ("trove", "troves") and len(positional) > 1 and positional[1].lower() == "reload":
+        run_troves_reload(base, bearer, extra_headers, debug)
+        return
+
+    if positional[0].lower() in ("trove", "troves") and len(positional) > 1 \
+            and positional[1].lower() in ("stale", "sync-state"):
+        run_troves_sync_state(base, bearer, extra_headers, debug, output_mode)
+        return
+
+    if positional[0].lower() in ("trove", "troves") and len(positional) > 1 and positional[1].lower() == "get":
+        if len(positional) < 3:
+            die("usage: morsor-cli troves get <trove-id>")
+        trove_id = positional[2]
+        http_request(
+            base, "GET", "/api/troves/" + urllib.parse.quote(trove_id, safe=""),
+            "", bearer, extra_headers, None, show_headers, debug, output_mode,
+        )
+        return
+
+    if positional[0].lower() == "login":
+        if len(positional) > 1:
+            die("login takes no arguments (use -b for base URL)")
+        if body_file:
+            die("--file is not valid with login")
+        if bearer_from_arg:
+            die("-T/--token is not valid with login")
+        if extra_headers:
+            die("-H is not valid with login")
+        if show_headers:
+            die("-i is not valid with login")
+        run_login(base, debug=debug)
+        return
+
+    if positional[0].lower() == "logout":
+        revoke_all = False
+        rest = positional[1:]
+        if rest == ["--all"]:
+            revoke_all = True
+            rest = []
+        if rest:
+            die("logout takes no arguments (or --all to revoke every device's token)")
+        if body_file:
+            die("--file is not valid with logout")
+        if extra_headers:
+            die("-H is not valid with logout")
+        run_logout(base, bearer, debug=debug, revoke_all=revoke_all)
+        return
+
+    idx = 0
+    first = positional[idx]
+    if is_http_method(first):
+        method = first.upper()
+        idx += 1
+        if idx >= len(positional):
+            die("missing path")
+        path = positional[idx]
+        idx += 1
+        if path.startswith("http://") or path.startswith("https://"):
+            die("path must be relative (e.g. /api/status), not a full URL")
+        if not path.startswith("/"):
+            path = "/" + path
+        query = ""
+        if idx < len(positional):
+            if positional[idx] != "--":
+                die("unexpected arguments after path (use -- for query string)")
+            idx += 1
+            query = "&".join(positional[idx:])
+    else:
+        spec = resolve_action(first)
+        if spec:
+            method, path = spec
+            idx += 1
+        else:
+            method = "GET"
+            path = "/api/search"
+        query = parse_shorthand_query(positional, idx)
+        if path == "/api/search" and (primary_trove or compare_troves):
+            hint = "" if spec else f" (unknown action {first!r})"
+            print(
+                f"morsor-cli: warning: -p/--primary and -c/--compare apply to dups/uniques, "
+                f"but this runs a plain search{hint}; those flags are ignored. "
+                f"Did you mean 'dups' or 'uniques'?",
+                file=sys.stderr,
+            )
+
+    # Expand trove aliases: local config merged with server-side trove groups (local wins
+    # on id clashes; see _merge_trove_aliases) before building the query string.
+    _aliases = _load_merged_trove_aliases(base, bearer, extra_headers, debug)
+    if _aliases:
+        trove_filter = _expand_trove_aliases(trove_filter, _aliases)
+        compare_troves = _expand_trove_aliases(compare_troves, _aliases)
+        if primary_trove:
+            expanded_primary = _expand_trove_aliases([primary_trove], _aliases)
+            if len(expanded_primary) > 1:
+                die(f"-p/--primary alias {primary_trove!r} expands to multiple troves "
+                    f"({', '.join(expanded_primary)}) — primary must be a single trove")
+            primary_trove = expanded_primary[0] if expanded_primary else primary_trove
+
+    # Resolve the "-" trove (inline items from --items file or stdin) by registering a
+    # temporary ephemeral trove and substituting its id wherever "-" was used. It is
+    # deleted again in the finally block below.
+    inline_trove_id: str | None = None
+    uses_inline = "-" in trove_filter or primary_trove == "-" or "-" in compare_troves
+    if uses_inline:
+        titles = _read_inline_items(items_file)
+        inline_trove_id = _register_inline_trove(base, bearer, extra_headers, debug, titles, items_file)
+        trove_filter = [inline_trove_id if t == "-" else t for t in trove_filter]
+        if primary_trove == "-":
+            primary_trove = inline_trove_id
+        compare_troves = [inline_trove_id if t == "-" else t for t in compare_troves]
+    elif items_file:
+        die("--items was given but no '-' trove was used (use '-' as a trove id, e.g. -p -)")
+
+    # Default compare set for duplicates/uniques: all troves except the primary.
+    if path in ("/api/search/duplicates", "/api/search/uniques") and not compare_troves:
+        all_ids = [str(o["id"]) for o in _fetch_troves_list(base, bearer, extra_headers, debug) if o.get("id")]
+        compare_troves = [tid for tid in all_ids if tid != primary_trove]
+        if compare_troves:
+            print(
+                f"morsor-cli: no -c given; comparing against all {len(compare_troves)} other troves",
+                file=sys.stderr,
+            )
+
+    extra_qs_parts: list[str] = []
+    for t in trove_filter:
+        extra_qs_parts.append("trove=" + urllib.parse.quote(t, safe=""))
+    if primary_trove:
+        extra_qs_parts.append("primaryTrove=" + urllib.parse.quote(primary_trove, safe=""))
+    for t in compare_troves:
+        extra_qs_parts.append("compareTrove=" + urllib.parse.quote(t, safe=""))
+    if extra_qs_parts:
+        extra_qs = "&".join(extra_qs_parts)
+        query = extra_qs + ("&" + query if query else "")
+
+    if body_file and method != "POST":
+        die("--file is only valid for POST")
+
+    try:
+        http_request(
+            base,
+            method,
+            path,
+            query,
+            bearer,
+            extra_headers,
+            body_file,
+            show_headers,
+            debug,
+            output_mode,
+        )
+    finally:
+        if inline_trove_id:
+            if debug:
+                print(f"[debug] deleting inline '-' trove {inline_trove_id}", file=sys.stderr)
+            _delete_ephemeral_trove(base, bearer, extra_headers, debug, inline_trove_id)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

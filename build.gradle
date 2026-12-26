@@ -1,0 +1,108 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.0.3'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    sourceCompatibility = '21'
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-flyway'
+    // Flyway 10+: Postgres is in flyway-database-postgresql, not flyway-core alone.
+    implementation 'org.flywaydb:flyway-database-postgresql'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'com.fasterxml.jackson.core:jackson-databind'
+    runtimeOnly 'org.postgresql:postgresql'
+    implementation 'software.amazon.awssdk:s3:2.25.0'
+    implementation 'software.amazon.awssdk:url-connection-client:2.25.0'
+    implementation 'org.apache.lucene:lucene-core:9.10.0'
+    implementation 'org.apache.lucene:lucene-queryparser:9.10.0'
+    implementation 'org.apache.lucene:lucene-analysis-common:9.10.0'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.security:spring-security-test'
+    // Upgrade test on the PostgreSQL version production runs; skipped where Docker isn't available.
+    testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+    testImplementation 'org.testcontainers:testcontainers-postgresql'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    // H2: the in-memory database of tests and demo instances (MORSOR_DEMO); otherwise Postgres (MORSOR_DATABASE_URL).
+    runtimeOnly 'com.h2database:h2'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    // Tests use their own H2 database and fixture troves (application-test.properties). Environment
+    // variables outrank that file, so a shell with MORSOR_DATABASE_URL or MORSOR_TROVE_SOURCE set
+    // (e.g. pointed at production) would otherwise run the tests against it. Don't pass any through.
+    environment = environment.findAll { k, v -> !k.startsWith('MORSOR_') }
+}
+
+// Locate the npm executable robustly. Gradle's Exec uses the (possibly stale) PATH the
+// daemon inherited, so a bare 'npm' often fails with "A problem occurred starting process"
+// even when npm works in your shell. We also probe common install dirs and an explicit
+// -Pnpm=/path override (or NPM env var).
+def resolveNpm = {
+    def override = project.findProperty('npm') ?: System.getenv('NPM')
+    if (override) {
+        def f = file(override)
+        if (f.isFile()) {
+            return f
+        }
+    }
+    def isWindows = System.getProperty('os.name').toLowerCase().contains('win')
+    def names = isWindows ? ['npm.cmd', 'npm.exe', 'npm'] : ['npm']
+    def dirs = []
+    (System.getenv('PATH') ?: '').split(File.pathSeparator).each { if (it) { dirs << it } }
+    dirs += ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
+    def nvmDir = new File("${System.getProperty('user.home')}/.nvm/versions/node")
+    if (nvmDir.isDirectory()) {
+        nvmDir.listFiles()?.sort()?.reverse()?.each { dirs << new File(it, 'bin').path }
+    }
+    for (d in dirs) {
+        for (n in names) {
+            def cand = new File(d, n)
+            if (cand.isFile() && cand.canExecute()) {
+                return cand
+            }
+        }
+    }
+    return null
+}
+
+tasks.register('buildFrontend', Exec) {
+    group = 'build'
+    description = 'Build React frontend into src/main/resources/static'
+    workingDir = file('frontend')
+    def npm = resolveNpm()
+    if (npm != null) {
+        commandLine npm.path, 'run', 'build'
+        // npm shells out to node; ensure node's dir is on PATH even if the daemon's isn't.
+        environment 'PATH', npm.parentFile.path + File.pathSeparator + (System.getenv('PATH') ?: '')
+    } else {
+        commandLine 'npm', 'run', 'build'
+    }
+    doFirst {
+        if (npm == null) {
+            throw new GradleException(
+                "Could not find 'npm'. Install Node.js (e.g. 'brew install node'), then either:\n" +
+                "  - run './gradlew --stop' and retry (a stale Gradle daemon may have an old PATH), or\n" +
+                "  - pass the path explicitly: ./gradlew test -Pnpm=/opt/homebrew/bin/npm, or\n" +
+                "  - skip the frontend build: ./gradlew test -PskipFrontendBuild")
+        }
+    }
+}
+if (!project.hasProperty('skipFrontendBuild')) {
+    processResources.dependsOn buildFrontend
+}

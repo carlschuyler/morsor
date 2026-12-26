@@ -1,0 +1,41 @@
+# Gradle
+.gradle/
+build/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.project
+.classpath
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Spring Boot
+*.log
+*.pid
+src/main/resources/static/
+
+# Java
+*.class
+*.jar
+*.war
+!gradle/wrapper/gradle-wrapper.jar
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+
+# direnv
+.envrc
+
+# Python (morsor-cli)
+**/__pycache__/
+*.pyc
+
+morsor-cli.yaml

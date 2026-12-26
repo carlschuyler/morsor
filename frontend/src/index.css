@@ -1,0 +1,126 @@
+:root {
+  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+
+  color-scheme: dark;
+  color: #abb2bf;
+  background-color: #2a2f38;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: rgba(186, 160, 255, 0.48);
+  color: inherit;
+}
+
+::-moz-selection {
+  background: rgba(186, 160, 255, 0.48);
+  color: inherit;
+}
+
+a {
+  font-weight: 500;
+  color: #6633cc;
+  text-decoration: inherit;
+}
+a:hover {
+  color: #535bf2;
+}
+
+body {
+  margin: 0;
+  display: flex;
+  place-items: center;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+/* The page container, for every page (login included, whose bundle has no other stylesheet). */
+#root {
+  width: 100%;
+  margin: 0 auto;
+  padding: 2rem;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+@media (max-width: 1920px) {
+  #root {
+    padding: 1.5rem;
+  }
+}
+
+@media (max-width: 1400px) {
+  #root {
+    padding: 1rem;
+  }
+}
+
+@media (max-width: 768px) {
+  #root {
+    padding: 0.75rem;
+  }
+}
+
+h1 {
+  font-size: 3.2em;
+  line-height: 1.1;
+}
+
+button {
+  border-radius: 8px;
+  border: 1px solid #ddd;
+  padding: 0.6em 1.2em;
+  font-size: 1em;
+  font-weight: 500;
+  font-family: inherit;
+  background-color: #f5f5f5;
+  color: #213547;
+  cursor: pointer;
+  transition: border-color 0.25s;
+}
+button:hover {
+  border-color: #6633cc;
+}
+button:focus,
+button:focus-visible {
+  outline: 4px auto -webkit-focus-ring-color;
+}
+
+/* Results-header toggle for rows a trove's default filter hides (desktop and mobile). */
+button.default-filter-toggle {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 500;
+  color: #6633cc;
+  text-decoration: underline;
+}
+button.default-filter-toggle:hover {
+  color: #535bf2;
+}
+
+/* "Not available in the demo" notice (demoNotice.ts) */
+.demo-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 1.5rem;
+  transform: translateX(-50%);
+  z-index: 10000;
+  max-width: calc(100vw - 2rem);
+  padding: 0.6rem 1rem;
+  border-radius: 0.5rem;
+  background: #333;
+  color: #fff;
+  font: inherit;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+.demo-notice[hidden] {
+  display: none;
+}

@@ -1,0 +1,136 @@
+.trove-dir-links-panel {
+  margin: 0.65rem 0 0.5rem;
+  border-top: 1px solid #e0d8f5;
+  padding-top: 0.5rem;
+}
+
+.trove-dir-links-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: #443366;
+  font-size: 0.88rem;
+  cursor: pointer;
+  padding: 0.2rem 0;
+  text-align: left;
+}
+
+.trove-dir-links-toggle:hover {
+  color: #6633cc;
+}
+
+.trove-dir-links-toggle-meta {
+  margin-left: auto;
+  font-size: 0.78rem;
+  color: #777;
+}
+
+.trove-dir-links-toggle-chevron {
+  font-size: 0.65rem;
+  color: #6633cc;
+}
+
+.trove-dir-links-body {
+  margin-top: 0.45rem;
+}
+
+.trove-dir-links-hint {
+  margin: 0 0 0.5rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: #666;
+}
+
+.trove-dir-links-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.trove-dir-links-item + .trove-dir-links-item {
+  margin-top: 0.35rem;
+}
+
+.trove-dir-links-warning {
+  margin: 0 0 0.5rem;
+  font-size: 0.78rem;
+  color: #a44;
+}
+
+.trove-dir-links-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.trove-dir-links-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.trove-dir-links-status {
+  font-size: 0.76rem;
+  color: #555;
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trove-dir-links-status--elsewhere {
+  font-style: italic;
+  color: #888;
+  max-width: 14rem;
+}
+
+.trove-dir-links-btn {
+  font-size: 0.76rem;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid #6633cc;
+  border-radius: 4px;
+  background: #6633cc;
+  color: #fff;
+  cursor: pointer;
+}
+
+.trove-dir-links-btn:hover:not(:disabled) {
+  background: #5528b8;
+}
+
+.trove-dir-links-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.trove-dir-links-btn--secondary {
+  background: #fff;
+  color: #6633cc;
+}
+
+.trove-dir-links-btn--secondary:hover:not(:disabled) {
+  background: #f3eeff;
+}
+
+.trove-dir-links-name {
+  font-size: 0.8rem;
+  color: #444;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-trove-picker .trove-dir-links-panel {
+  margin: 0.5rem 0.75rem 0;
+  padding-top: 0.45rem;
+}
+
+.mobile-trove-picker .trove-dir-links-list {
+  max-height: 10rem;
+}

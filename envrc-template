@@ -1,0 +1,37 @@
+# Required: the database and the trove source.
+
+# Postgres (users, API tokens, dynamic troves, saved queries...), as a libpq URL (the form psql and pg_dump take).
+# Used by ./bootrun-proddb.sh (production's, Flyway validate-only) and ./pgsql-prod.sh. ./run-dev.sh ignores it:
+# it uses its own Postgres in Docker. Percent-encode any @ / : # ? % in the password.
+export MORSOR_DATABASE_URL='postgresql://user:password@host:5432/database?sslmode=require'
+
+# Where troves come from: s3://<bucket> (see docs/DATA.md), or the canned data file:./fixtures/data/*.json
+# (run from the project root; any file: or classpath*: pattern works).
+export MORSOR_TROVE_SOURCE=s3://your-bucket
+
+# Needed when MORSOR_TROVE_SOURCE is s3://...
+export AWS_REGION='us-west-2'
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+
+# Variables to limit which troves are loaded (all are loaded and indexed in memory at startup).
+# limits which troves are loaded. If not set, all troves are loaded except those listed in MORSOR_EXCLUDE_TROVE_IDS
+#export MORSOR_INCLUDE_TROVE_IDS=trove-id-1,trove-id-2,...
+# excludes the troves listed, even if they ARE listed in MORSOR_INCLUDE_TROVE_IDS
+#export MORSOR_EXCLUDE_TROVE_IDS=trove-id-3,trove-id-4,...
+
+# Search/duplicates/uniques result cache: TTL in minutes (default 720 = 12h), max memory in bytes (default 1GB).
+# When the cache is full, results are still returned but not cached; the UI shows a warning.
+#export MORSOR_CACHE_TTL_MINUTES=720
+#export MORSOR_CACHE_MAX_BYTES=1073741824
+
+# Login session timeout (Spring Boot duration; default 12h). Example values: 30m, 12h, 1d
+#export MORSOR_SESSION_TIMEOUT=12h
+
+# Docker image settings (deploy/image.sh)
+# Build platform (default linux/amd64: what Render runs).
+#export MORSOR_ARCHITECTURE=linux/amd64
+# Image repository and name (required by deploy/image.sh).
+#export MORSOR_REGISTRY=your-dockerhub-user/morsor
+# Image version (default: the deploy time in UTC and the commit).
+#export MORSOR_VERSION=latest
